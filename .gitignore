@@ -1,0 +1,9 @@
+.env
+jax/
+.pytest_cache/
+__pycache__/
+*.egg-info/
+example/
+nextsteps.md
+research.md
+.code_assist/

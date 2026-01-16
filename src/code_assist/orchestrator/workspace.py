@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from code_assist.orchestrator.git_ops import GitError, branch_exists, current_branch, git
+
+
+class WorkspaceManager:
+    def __init__(self, repo: Path, state_dir: Path):
+        self.repo = repo
+        self.state_dir = state_dir
+        self.worktrees_dir = self.state_dir / "worktrees"
+
+    def ensure_dirs(self) -> None:
+        self.worktrees_dir.mkdir(parents=True, exist_ok=True)
+
+    def worktree_path(self, task_id: str) -> Path:
+        return self.worktrees_dir / task_id
+
+    def task_branch(self, task_id: str) -> str:
+        return f"task/{task_id}"
+
+    def ensure_worktree(self, task_id: str, base_branch: str) -> Path:
+        self.ensure_dirs()
+        wt_path = self.worktree_path(task_id)
+        branch = self.task_branch(task_id)
+
+        if wt_path.exists():
+            # Already created.
+            return wt_path
+
+        if not branch_exists(self.repo, base_branch):
+            # Fall back to current branch if caller passed something that doesn't exist.
+            base_branch = current_branch(self.repo)
+
+        # Create new branch from base branch and add worktree.
+        git(self.repo, ["worktree", "add", "-b", branch, str(wt_path), base_branch])
+        return wt_path
+
+    def remove_worktree(self, task_id: str) -> None:
+        wt_path = self.worktree_path(task_id)
+        if wt_path.exists():
+            # Force removal; keeps branch around unless explicitly deleted.
+            git(self.repo, ["worktree", "remove", "--force", str(wt_path)])
+
+    def merge_to_target(self, task_id: str, target_branch: str, *, message: str) -> None:
+        branch = self.task_branch(task_id)
+        if not branch_exists(self.repo, target_branch):
+            raise GitError(f"Target branch {target_branch!r} does not exist")
+        if not branch_exists(self.repo, branch):
+            raise GitError(f"Task branch {branch!r} does not exist")
+        git(self.repo, ["checkout", target_branch])
+        git(self.repo, ["merge", "--no-ff", branch, "-m", message])
+
+

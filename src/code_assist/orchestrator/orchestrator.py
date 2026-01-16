@@ -90,6 +90,42 @@ class Orchestrator:
                 encoding="utf-8",
             )
 
+        # Additional ready-to-use profiles (commands are skipped if missing).
+        py_fast = self.paths.profiles_dir / "python_fast.json"
+        if not py_fast.exists():
+            py_fast.write_text(
+                json.dumps(
+                    {
+                        "name": "python_fast",
+                        "gates": [
+                            {"name": "ruff", "cmd": ["ruff", "check", "."], "hard": True, "skip_if_missing": True},
+                            {"name": "pytest", "cmd": ["python", "-m", "pytest", "-q"], "hard": True},
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+        py_strict = self.paths.profiles_dir / "python_strict.json"
+        if not py_strict.exists():
+            py_strict.write_text(
+                json.dumps(
+                    {
+                        "name": "python_strict",
+                        "gates": [
+                            {"name": "ruff", "cmd": ["ruff", "check", "."], "hard": True, "skip_if_missing": True},
+                            {"name": "format", "cmd": ["ruff", "format", "--check", "."], "hard": True, "skip_if_missing": True},
+                            {"name": "mypy", "cmd": ["mypy", "."], "hard": False, "skip_if_missing": True},
+                            {"name": "bandit", "cmd": ["bandit", "-q", "-r", "."], "hard": False, "skip_if_missing": True},
+                            {"name": "pytest", "cmd": ["python", "-m", "pytest", "-q"], "hard": True},
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
     def create_task(self, *, objective: str, task_type: str = "bugfix") -> Task:
         self.init_repo_state()
         # Stable, simple ID scheme for now.
@@ -288,8 +324,10 @@ class Orchestrator:
             if verdict.status == "PASS":
                 task.status = "PROMOTE"
                 self.log.upsert_task(task)
-                self.workspace.merge_to_target(task_id, target_branch, message=f"promote {task_id}")
-                self.log.append(Event(task_id=task_id, type="PROMOTED", payload={"target_branch": target_branch}))
+                merge_commit = self.workspace.merge_to_target(task_id, target_branch, message=f"promote {task_id}")
+                self.log.append(
+                    Event(task_id=task_id, type="PROMOTED", payload={"target_branch": target_branch, "merge_commit": merge_commit})
+                )
                 src = self.log.get_proposal_source(task_id=task_id, proposal_key=proposal_key)
                 if src is not None and src[0] == "agent" and src[1]:
                     self.log.record_agent_outcome(task_type=task.task_type, agent_name=src[1], status="PASS")

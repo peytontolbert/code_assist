@@ -43,7 +43,7 @@ class WorkspaceManager:
             # Force removal; keeps branch around unless explicitly deleted.
             git(self.repo, ["worktree", "remove", "--force", str(wt_path)])
 
-    def merge_to_target(self, task_id: str, target_branch: str, *, message: str) -> None:
+    def merge_to_target(self, task_id: str, target_branch: str, *, message: str) -> str:
         branch = self.task_branch(task_id)
         if not branch_exists(self.repo, target_branch):
             raise GitError(f"Target branch {target_branch!r} does not exist")
@@ -51,5 +51,6 @@ class WorkspaceManager:
             raise GitError(f"Task branch {branch!r} does not exist")
         git(self.repo, ["checkout", target_branch])
         git(self.repo, ["merge", "--no-ff", branch, "-m", message])
+        return git(self.repo, ["rev-parse", "HEAD"])
 
 

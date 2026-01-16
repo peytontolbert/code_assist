@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -25,6 +26,22 @@ class VerificationRunner:
 
         for gate in profile.gates:
             log_path = gates_dir / f"{gate.name}.log"
+            if gate.skip_if_missing and shutil.which(gate.cmd[0]) is None:
+                log_path.write_text(
+                    f"$ {' '.join(gate.cmd)}\n\nSKIPPED: missing executable {gate.cmd[0]!r}\n",
+                    encoding="utf-8",
+                )
+                gate_results.append(
+                    GateResult(
+                        name=gate.name,
+                        status="SKIP",
+                        return_code=127,
+                        duration_ms=0,
+                        log_path=str(log_path),
+                    )
+                )
+                log_refs.append(str(log_path))
+                continue
             start = time.time()
             env = os.environ.copy()
             # Avoid polluting repos/worktrees with Python bytecode during verification runs.

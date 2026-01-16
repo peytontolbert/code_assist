@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -38,17 +39,84 @@ class ContextPackCompiler:
         profile_json = json.loads(profile_path.read_text(encoding="utf-8")) if profile_path.exists() else None
 
         worktree_meta: dict[str, Any] | None = None
+        snippets: list[dict[str, Any]] = []
+        failure_log_tails: list[dict[str, Any]] = []
         if worktree is not None:
             try:
                 head = git(worktree, ["rev-parse", "HEAD"], cwd=worktree)
                 diff = git(worktree, ["diff", "--stat"], cwd=worktree)
+                diff_full = git(worktree, ["diff"], cwd=worktree)
+                if len(diff_full) > 50_000:
+                    diff_full = diff_full[:50_000] + "\n... (truncated)\n"
                 worktree_meta = {
                     "path": str(worktree),
                     "head": head,
                     "diff_stat": diff,
+                    "diff": diff_full,
                 }
             except Exception:
                 worktree_meta = {"path": str(worktree)}
+
+        # Extract useful excerpts from the failure bundle.
+        primary_error = None
+        log_refs: list[str] = []
+        if failure_bundle is not None:
+            verdict = failure_bundle.get("verdict") if isinstance(failure_bundle, dict) else None
+            if isinstance(verdict, dict):
+                primary_error = verdict.get("primary_error")
+                log_refs = list(verdict.get("log_refs") or [])
+
+        def tail_text(p: Path, limit_chars: int = 8000) -> str:
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                return ""
+            if len(txt) <= limit_chars:
+                return txt
+            return txt[-limit_chars:]
+
+        for ref in log_refs[:5]:
+            p = Path(ref)
+            if p.exists():
+                failure_log_tails.append({"path": str(p), "tail": tail_text(p)})
+
+        # Attempt to extract file:line references from primary_error and embed snippets.
+        if worktree is not None and isinstance(primary_error, str):
+            # Patterns: "path.py:123:" and 'File "path.py", line 123'
+            fl_pairs: set[tuple[str, int]] = set()
+            for m in re.finditer(r"([A-Za-z0-9_./-]+\.py):(\d+)", primary_error):
+                fl_pairs.add((m.group(1), int(m.group(2))))
+            for m in re.finditer(r'File "([^"]+\.py)", line (\d+)', primary_error):
+                fl_pairs.add((m.group(1), int(m.group(2))))
+
+            for file_path, line in sorted(fl_pairs)[:8]:
+                rel = file_path
+                # Normalize common pytest prefixes like worktree absolute paths.
+                try:
+                    rel_path = Path(rel)
+                    if rel_path.is_absolute():
+                        try:
+                            rel = str(rel_path.relative_to(worktree))
+                        except Exception:
+                            rel = rel_path.name
+                except Exception:
+                    pass
+                candidate = (worktree / rel).resolve()
+                if not candidate.exists() or not candidate.is_file():
+                    continue
+                lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+                start = max(1, line - 20)
+                end = min(len(lines), line + 20)
+                excerpt = "\n".join(f"{i+1}: {lines[i]}" for i in range(start - 1, end))
+                snippets.append(
+                    {
+                        "path": rel,
+                        "start_line": start,
+                        "end_line": end,
+                        "focus_line": line,
+                        "excerpt": excerpt,
+                    }
+                )
 
         pack = {
             "task": task.model_dump(mode="json"),
@@ -57,6 +125,8 @@ class ContextPackCompiler:
             "repo_map": repo_map,
             "worktree": worktree_meta,
             "failure_bundle": failure_bundle,
+            "failure_log_tails": failure_log_tails,
+            "snippets": snippets,
         }
 
         out_path = self.artifacts_dir / task.task_id / "context_pack.json"

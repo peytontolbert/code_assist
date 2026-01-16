@@ -45,6 +45,7 @@ class GateSpec(BaseModel):
     cmd: list[str]
     hard: bool = True
     timeout_seconds: int = 900
+    skip_if_missing: bool = False
 
 
 class VerifyProfile(BaseModel):
@@ -54,7 +55,7 @@ class VerifyProfile(BaseModel):
 
 class GateResult(BaseModel):
     name: str
-    status: Literal["PASS", "FAIL"]
+    status: Literal["PASS", "FAIL", "SKIP"]
     return_code: int
     duration_ms: int
     log_path: str

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
@@ -80,6 +82,41 @@ class ContextPackCompiler:
             if p.exists():
                 failure_log_tails.append({"path": str(p), "tail": tail_text(p)})
 
+        def rg_search(pattern: str) -> list[dict[str, Any]]:
+            if worktree is None:
+                return []
+            if shutil.which("rg") is None:
+                return []
+            # Keep it deterministic and small.
+            proc = subprocess.run(
+                ["rg", "-n", "--no-heading", "--max-count", "50", pattern, "."],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode not in (0, 1):  # 1 = no matches
+                return []
+            hits: list[dict[str, Any]] = []
+            for line in proc.stdout.splitlines()[:50]:
+                # path:line:content
+                parts = line.split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hits.append({"path": parts[0], "line": int(parts[1]), "text": parts[2]})
+            return hits
+
+        rg_queries: list[dict[str, Any]] = []
+        if isinstance(primary_error, str) and primary_error.strip():
+            # Try the exception type or assertion line as a query.
+            first_line = primary_error.strip().splitlines()[0][:200]
+            rg_queries.append({"pattern": first_line, "hits": rg_search(first_line)})
+            # Also search for "E   ..." pytest lines if present.
+            m = re.search(r"^E\\s+(.+)$", primary_error, flags=re.MULTILINE)
+            if m:
+                pat = m.group(1)[:200]
+                rg_queries.append({"pattern": pat, "hits": rg_search(pat)})
+
         # Attempt to extract file:line references from primary_error and embed snippets.
         if worktree is not None and isinstance(primary_error, str):
             # Patterns: "path.py:123:" and 'File "path.py", line 123'
@@ -127,6 +164,7 @@ class ContextPackCompiler:
             "failure_bundle": failure_bundle,
             "failure_log_tails": failure_log_tails,
             "snippets": snippets,
+            "rg_queries": rg_queries,
         }
 
         out_path = self.artifacts_dir / task.task_id / "context_pack.json"

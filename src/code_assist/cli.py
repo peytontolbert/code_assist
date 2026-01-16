@@ -215,21 +215,22 @@ def task_rollback(
     no_edit: bool = typer.Option(True, help="Use --no-edit on git revert"),
 ) -> None:
     orch = Orchestrator.for_repo(repo)
-    orch.init_repo_state()
-    events = orch.log.list_events(task_id)
-    promoted = [e for e in events if e.type == "PROMOTED"]
-    if not promoted:
-        raise typer.BadParameter("No PROMOTED event found for task_id")
-    last = promoted[-1]
-    merge_commit = (last.payload or {}).get("merge_commit")
-    if not merge_commit:
-        raise typer.BadParameter("PROMOTED event is missing merge_commit (older tasks)")
-    args = ["git", "revert"]
-    if no_edit:
-        args.append("--no-edit")
-    args.append(str(merge_commit))
-    subprocess.run(args, cwd=str(repo), check=True)
+    merge_commit = orch.rollback_task(task_id=task_id, no_edit=no_edit)
     print(json.dumps({"rolled_back": merge_commit}, indent=2))
+
+
+@app.command("task-clean")
+def task_clean(
+    repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
+    task_id: str = typer.Option(...),
+    delete_branch: bool = typer.Option(False, help="Also delete task branch task/<TASK_ID>"),
+) -> None:
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+    orch.workspace.remove_worktree(task_id)
+    if delete_branch:
+        orch.workspace.delete_task_branch(task_id)
+    print(json.dumps({"cleaned": task_id, "deleted_branch": delete_branch}, indent=2))
 
 def main() -> None:
     app()

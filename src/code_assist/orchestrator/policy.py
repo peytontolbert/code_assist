@@ -14,6 +14,17 @@ class PolicyError(RuntimeError):
 class PolicyConfig:
     forbidden_prefixes: tuple[str, ...] = (".git/", ".code_assist/")
     max_patch_bytes: int = 500_000
+    max_files_touched: int = 50
+    deny_path_regexes: tuple[str, ...] = (
+        r"(^|/)\.env(\.|$)",
+        r"(^|/)\.env\..+",
+        r"(^|/)id_rsa(\.|$)",
+        r"(^|/)id_ed25519(\.|$)",
+        r"\.pem$",
+        r"\.key$",
+        r"\.p12$",
+        r"\.pfx$",
+    )
 
 
 class PolicyEngine:
@@ -37,6 +48,14 @@ class PolicyEngine:
         if len(patch_text.encode("utf-8")) > self.config.max_patch_bytes:
             raise PolicyError(f"Patch too large (> {self.config.max_patch_bytes} bytes)")
 
+        if "GIT binary patch" in patch_text or "Binary files " in patch_text:
+            raise PolicyError("Binary patches are not allowed")
+
+        touched = self.touched_paths(patch_text)
+        if len(touched) > self.config.max_files_touched:
+            raise PolicyError(f"Patch touches too many files ({len(touched)} > {self.config.max_files_touched})")
+
+        deny = [re.compile(x) for x in self.config.deny_path_regexes]
         for raw in self._extract_paths(patch_text):
             # Normalize path without allowing traversal.
             p = PurePosixPath(raw)
@@ -50,6 +69,9 @@ class PolicyEngine:
             for pref in self.config.forbidden_prefixes:
                 if norm.startswith(pref):
                     raise PolicyError(f"Patch touches forbidden path {norm!r} (prefix {pref!r})")
+            for rx in deny:
+                if rx.search(norm):
+                    raise PolicyError(f"Patch touches denied path {norm!r}")
 
     def touched_paths(self, patch_text: str) -> list[str]:
         """

@@ -51,6 +51,15 @@ class GateSpec(BaseModel):
 class VerifyProfile(BaseModel):
     name: str
     gates: list[GateSpec]
+    sandbox: Optional["SandboxSpec"] = None
+
+
+class SandboxSpec(BaseModel):
+    type: Literal["local", "docker"] = "local"
+    skip_if_missing: bool = False
+    # Docker only:
+    image: Optional[str] = None
+    workdir: str = "/repo"
 
 
 class GateResult(BaseModel):
@@ -79,6 +88,9 @@ class Proposal(BaseModel):
     how_to_test: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+
+
+VerifyProfile.model_rebuild()
 
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from code_assist.orchestrator.git_ops import GitError, branch_exists, current_branch, git
@@ -43,14 +44,36 @@ class WorkspaceManager:
             # Force removal; keeps branch around unless explicitly deleted.
             git(self.repo, ["worktree", "remove", "--force", str(wt_path)])
 
+    def delete_task_branch(self, task_id: str) -> None:
+        branch = self.task_branch(task_id)
+        if branch_exists(self.repo, branch):
+            git(self.repo, ["branch", "-D", branch])
+
     def merge_to_target(self, task_id: str, target_branch: str, *, message: str) -> str:
         branch = self.task_branch(task_id)
         if not branch_exists(self.repo, target_branch):
             raise GitError(f"Target branch {target_branch!r} does not exist")
         if not branch_exists(self.repo, branch):
             raise GitError(f"Task branch {branch!r} does not exist")
-        git(self.repo, ["checkout", target_branch])
-        git(self.repo, ["merge", "--no-ff", branch, "-m", message])
-        return git(self.repo, ["rev-parse", "HEAD"])
+        # Safety: don't disrupt a dirty working tree. Ignore untracked files (e.g. .code_assist/)
+        # and only block if there are tracked/staged changes.
+        for diff_cmd in (["git", "diff", "--quiet"], ["git", "diff", "--cached", "--quiet"]):
+            proc = subprocess.run(diff_cmd, cwd=str(self.repo), capture_output=True, text=True)
+            if proc.returncode == 0:
+                continue
+            if proc.returncode == 1:
+                raise GitError("Refusing to promote: repo has tracked/staged modifications")
+            raise GitError(f"{' '.join(diff_cmd)} failed (code {proc.returncode})\nSTDERR:\n{proc.stderr}")
+        prev = current_branch(self.repo)
+        try:
+            git(self.repo, ["checkout", target_branch])
+            git(self.repo, ["merge", "--no-ff", branch, "-m", message])
+            return git(self.repo, ["rev-parse", "HEAD"])
+        finally:
+            # Restore previous branch to reduce surprise for users running locally.
+            try:
+                git(self.repo, ["checkout", prev])
+            except Exception:
+                pass
 
 

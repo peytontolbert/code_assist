@@ -4,18 +4,37 @@ import json
 import re
 import shutil
 import subprocess
+from pathlib import PurePosixPath
 from pathlib import Path
 from typing import Any, Optional
 
 from code_assist.orchestrator.git_ops import git
-from code_assist.orchestrator.models import Task
+from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
+from code_assist.orchestrator.models import PlanNode, Task, TaskPlan
+from code_assist.orchestrator.redaction import redact_json
+from code_assist.orchestrator.config import DomainKnowledgeSettings
+from code_assist.orchestrator.adr_rfc import build_adr_index
+from code_assist.retrieval.indexer import RepoIndexer
+from code_assist.retrieval.retriever import RepoRetriever
 
 
 class ContextPackCompiler:
-    def __init__(self, repo: Path, artifacts_dir: Path, profiles_dir: Path):
+    def __init__(
+        self,
+        repo: Path,
+        artifacts_dir: Path,
+        profiles_dir: Path,
+        *,
+        knowledge: SQLiteKnowledgeStore | None = None,
+        domain_knowledge: DomainKnowledgeSettings | None = None,
+    ):
         self.repo = repo
         self.artifacts_dir = artifacts_dir
         self.profiles_dir = profiles_dir
+        self.knowledge = knowledge
+        self.domain_knowledge = domain_knowledge or DomainKnowledgeSettings()
+        self._indexer = RepoIndexer(store=knowledge) if knowledge is not None else None
+        self._retriever = RepoRetriever(store=knowledge) if knowledge is not None else None
 
     def compile(
         self,
@@ -23,7 +42,10 @@ class ContextPackCompiler:
         task: Task,
         verify_profile: str,
         failure_bundle: dict[str, Any] | None,
+        chat_history: list[dict[str, Any]] | None = None,
         worktree: Optional[Path] = None,
+        plan: TaskPlan | None = None,
+        node: PlanNode | None = None,
     ) -> Path:
         """
         Deterministic 'context pack' artifact.
@@ -81,6 +103,61 @@ class ContextPackCompiler:
             p = Path(ref)
             if p.exists():
                 failure_log_tails.append({"path": str(p), "tail": tail_text(p)})
+
+        def _read_excerpt(*, abs_path: Path, max_chars: int) -> str:
+            try:
+                txt = abs_path.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                return ""
+            if len(txt) > max_chars:
+                return txt[:max_chars] + "\n... (truncated)\n"
+            return txt
+
+        def _select_tracked_by_globs(*, tracked: list[str], globs: list[str]) -> list[str]:
+            out: list[str] = []
+            seen: set[str] = set()
+            def _match(rel: str, g: str) -> bool:
+                """
+                pathlib's PurePath.match does NOT treat `**` like typical globstar in all cases
+                (e.g. 'docs/spec/**/*.md' does not match 'docs/spec/x.md').
+                We support a practical subset by also trying a "collapsed" glob where '/**/' becomes '/'.
+                """
+                gg = (g or "").strip()
+                if not gg:
+                    return False
+                p = PurePosixPath(rel)
+                try:
+                    if p.match(gg):
+                        return True
+                except Exception:
+                    pass
+                if "/**/" in gg:
+                    try:
+                        if p.match(gg.replace("/**/", "/")):
+                            return True
+                    except Exception:
+                        return False
+                return False
+
+            for rel in tracked:
+                if rel in seen:
+                    continue
+                if any(_match(rel, g) for g in globs):
+                    seen.add(rel)
+                    out.append(rel)
+            return out
+
+        # --- Domain knowledge (opt-in) ---
+        dk = self.domain_knowledge
+        dk_artifacts: dict[str, Any] = {
+            "enabled": bool(getattr(dk, "enabled", False)),
+            "config": dk.model_dump(mode="json"),
+            "pinned_docs": [],
+            "dependency_manifests": [],
+            "retrieval_snippets": [],
+            "adr_rfc": None,
+            "errors": [],
+        }
 
         def rg_search(pattern: str) -> list[dict[str, Any]]:
             if worktree is None:
@@ -155,21 +232,180 @@ class ContextPackCompiler:
                     }
                 )
 
+        retrieval_snippets: list[dict[str, Any]] = []
+        episodic_memory: list[dict[str, Any]] = []
+        index_stats: dict[str, Any] | None = None
+        if worktree is not None and self.knowledge is not None and self._indexer is not None and self._retriever is not None:
+            try:
+                st = self._indexer.refresh(worktree=worktree)
+                index_stats = {
+                    "files_seen": st.files_seen,
+                    "files_indexed": st.files_indexed,
+                    "files_updated": st.files_updated,
+                    "files_deleted": st.files_deleted,
+                    "chunks_written": st.chunks_written,
+                }
+                query_text = "\n".join([task.objective or "", primary_error or ""]).strip()
+                hits = self._retriever.search(query_text=query_text, top_k=8)
+                retrieval_snippets = [
+                    {
+                        "path": h.path,
+                        "start_line": h.start_line,
+                        "end_line": h.end_line,
+                        "score": h.score,
+                        "excerpt": h.excerpt,
+                    }
+                    for h in hits
+                ]
+                episodic_memory = self.knowledge.retrieve_episodic_memory(
+                    task_type=task.task_type, query_text=query_text, limit=3
+                )
+
+                if dk.enabled:
+                    # Pinned docs (always include).
+                    tracked = git(worktree, ["ls-files"], cwd=worktree).splitlines()
+                    tracked = [p for p in tracked if p and not p.startswith(".code_assist/")]
+                    pinned = _select_tracked_by_globs(tracked=tracked, globs=list(dk.always_include_globs or []))
+                    pinned = pinned[: max(0, int(dk.max_files))]
+                    for rel in pinned:
+                        abs_path = (worktree / rel).resolve()
+                        try:
+                            if not abs_path.is_file():
+                                continue
+                            if int(abs_path.stat().st_size) > int(dk.max_file_bytes):
+                                continue
+                            dk_artifacts["pinned_docs"].append(
+                                {"path": rel, "excerpt": _read_excerpt(abs_path=abs_path, max_chars=int(dk.max_excerpt_chars))}
+                            )
+                        except Exception:
+                            continue
+
+                    # Dependency manifests (small, deterministic set).
+                    if dk.include_dependency_manifests:
+                        manifest_candidates = [
+                            "pyproject.toml",
+                            "requirements.txt",
+                            "requirements-dev.txt",
+                            "requirements-dev.in",
+                            "requirements.in",
+                            "setup.cfg",
+                            "setup.py",
+                            "Pipfile",
+                            "Pipfile.lock",
+                            "poetry.lock",
+                            "package.json",
+                            "package-lock.json",
+                            "pnpm-lock.yaml",
+                            "yarn.lock",
+                            "Cargo.toml",
+                            "Cargo.lock",
+                            "go.mod",
+                            "go.sum",
+                        ]
+                        for rel in manifest_candidates:
+                            abs_path = (worktree / rel).resolve()
+                            if not abs_path.exists() or not abs_path.is_file():
+                                continue
+                            try:
+                                if int(abs_path.stat().st_size) > int(dk.max_file_bytes):
+                                    continue
+                                dk_artifacts["dependency_manifests"].append(
+                                    {"path": rel, "excerpt": _read_excerpt(abs_path=abs_path, max_chars=int(dk.max_excerpt_chars))}
+                                )
+                            except Exception:
+                                continue
+
+                    # Doc-only retrieval (scoped to include_globs).
+                    allow_globs = list(dk.include_globs or [])
+                    # Use same query_text, but cap results separately.
+                    doc_hits = self._retriever.search(
+                        query_text=query_text,
+                        top_k=int(dk.top_k_snippets),
+                        path_allow_globs=allow_globs if allow_globs else None,
+                    )
+                    dk_artifacts["retrieval_snippets"] = [
+                        {
+                            "path": h.path,
+                            "start_line": h.start_line,
+                            "end_line": h.end_line,
+                            "score": h.score,
+                            "excerpt": h.excerpt,
+                        }
+                        for h in doc_hits
+                    ]
+
+                    # ADR/RFC tag index (small, structured constraints).
+                    try:
+                        dk_artifacts["adr_rfc"] = build_adr_index(
+                            repo_root=worktree,
+                            doc_globs=[
+                                "adr/**/*.md",
+                                "adrs/**/*.md",
+                                "docs/adr/**/*.md",
+                                "rfc/**/*.md",
+                                "docs/rfc/**/*.md",
+                            ],
+                            max_files=max(1, min(25, int(dk.max_files))),
+                        )
+                    except Exception:
+                        dk_artifacts["adr_rfc"] = None
+            except Exception:
+                # Best-effort; keep pack compilation resilient.
+                retrieval_snippets = []
+                episodic_memory = []
+                index_stats = None
+                if dk.enabled:
+                    dk_artifacts["errors"].append("domain_knowledge_failed")
+
+        # --- Incident lifecycle artifacts (always-on incident loop) ---
+        incident: dict[str, Any] | None = None
+        try:
+            base = (self.artifacts_dir / task.task_id / "incident").resolve()
+            if base.exists() and base.is_dir():
+                items: list[dict[str, Any]] = []
+                for p in sorted([x for x in base.rglob("*.json") if x.is_file()], key=lambda x: (x.parent.name, x.name)):
+                    try:
+                        txt = p.read_text(encoding="utf-8", errors="replace")
+                        if len(txt) > 8000:
+                            txt = txt[:8000] + "\n... (truncated)\n"
+                        rel = str(p.relative_to(self.artifacts_dir / task.task_id))
+                        # Keep as JSON when possible for easy agent consumption.
+                        try:
+                            obj = json.loads(txt)
+                        except Exception:
+                            obj = txt
+                        items.append({"path": rel, "data": obj})
+                    except Exception:
+                        continue
+                    if len(items) >= 20:
+                        break
+                incident = {"artifacts": items, "artifacts_count": len(items)}
+        except Exception:
+            incident = None
+
         pack = {
             "task": task.model_dump(mode="json"),
             "verify_profile": verify_profile,
             "verify_profile_json": profile_json,
+            "plan": plan.model_dump(mode="json") if plan is not None else None,
+            "plan_node": node.model_dump(mode="json") if node is not None else None,
             "repo_map": repo_map,
             "worktree": worktree_meta,
             "failure_bundle": failure_bundle,
+            "chat_history": chat_history or [],
             "failure_log_tails": failure_log_tails,
             "snippets": snippets,
             "rg_queries": rg_queries,
+            "retrieval_snippets": retrieval_snippets,
+            "episodic_memory": episodic_memory,
+            "index_stats": index_stats,
+            "domain_knowledge": dk_artifacts,
+            "incident": incident,
         }
 
         out_path = self.artifacts_dir / task.task_id / "context_pack.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(pack, indent=2), encoding="utf-8")
+        out_path.write_text(json.dumps(redact_json(pack), indent=2), encoding="utf-8")
         return out_path
 
 

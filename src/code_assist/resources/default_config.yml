@@ -1,0 +1,83 @@
+daily_budget_usd: 10.0
+
+openai:
+  enabled: false
+  base_url: https://api.openai.com
+  api_key: ""
+  model: gpt-4o-mini
+  temperature: 0.0
+  max_tokens: 1400
+  timeout_seconds: 120
+  price_table: {}
+
+hf_local:
+  model_id: meta-llama/Llama-3.2-3B-Instruct
+  cache_dir: /data/checkpoints
+  local_files_only: true
+  device: null
+  max_new_tokens: 512
+  temperature: 0.2
+
+routing:
+  preferred_agents: ["openai_compat", "hf_local", "mock"]
+
+domain_knowledge:
+  enabled: false
+  include_globs:
+    - "docs/**/*.md"
+    - "spec/**/*.md"
+    - "adr/**/*.md"
+    - "adrs/**/*.md"
+    - "design/**/*.md"
+    - "rfc/**/*.md"
+    - "README.md"
+  always_include_globs:
+    - "docs/spec/**/*.md"
+    - "spec/**/*.md"
+    - "README.md"
+  tracked_only: true
+  include_dependency_manifests: true
+  max_files: 25
+  max_file_bytes: 120000
+  top_k_snippets: 8
+  max_excerpt_chars: 4000
+
+oracle_confidence:
+  enabled: true
+  # Policy threshold in [0,1]. 0.0 disables blocking by confidence.
+  minimum_required: 0.0
+
+oracle_coverage:
+  enabled: true
+  # "Coverage as a contract" budgets (0 disables each requirement).
+  min_acceptance_blocks: 0
+  min_invariant_blocks: 0
+  min_golden_trace_cases: 0
+  min_differential_cases: 0
+  min_fuzz_iterations: 0
+  # Placeholder (not enforced yet unless a repo provides coverage tooling):
+  coverage_threshold: null
+  critical_module_globs: []
+
+lvs:
+  enabled: true
+  # Recent verification PASS runs required before running "soak-like" gates (soak/dast/perf/fuzz).
+  stable_passes_before_soak: 1
+  # How many recent verification events to scan for gate stats.
+  history_limit: 200
+
+stuckness:
+  enabled: true
+  # Triggers:
+  same_failure_signature_attempts: 3
+  confidence_plateau_attempts: 3
+  confidence_epsilon: 0.01
+  no_new_evidence_attempts: 3
+  flake_streak_attempts: 3
+  # Enforcements (ladder):
+  require_evidence_patch: true
+  stuck_max_loc_delta: 400
+  ask_human_after_stuck_events: 2
+  escalate_model_after_stuck_events: 1
+
+

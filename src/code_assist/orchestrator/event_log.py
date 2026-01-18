@@ -8,11 +8,15 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from code_assist.orchestrator.models import Event, Task, utc_now
+from code_assist.orchestrator.redaction import redact_json
 
 
 class SQLiteEventLog:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, jsonl_dir: Path | None = None):
         self.db_path = db_path
+        # Optional artifact root for structured JSONL logs.
+        # If set, events are also appended to: <jsonl_dir>/<task_id>/events.jsonl
+        self.jsonl_dir = jsonl_dir
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -85,18 +89,85 @@ class SQLiteEventLog:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_kv (
+                  task_id TEXT NOT NULL,
+                  key TEXT NOT NULL,
+                  value_json TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (task_id, key)
+                )
+                """
+            )
 
-    def append(self, event: Event) -> None:
+    def set_task_kv(self, *, task_id: str, key: str, value: Any) -> None:
         with self._conn() as conn:
             conn.execute(
+                """
+                INSERT OR REPLACE INTO task_kv (task_id, key, value_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (task_id, key, json.dumps(value, separators=(",", ":"), ensure_ascii=False), utc_now().isoformat()),
+            )
+
+    def get_task_kv(self, *, task_id: str, key: str) -> Any | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT value_json FROM task_kv WHERE task_id=? AND key=?", (task_id, key)).fetchone()
+        if not row:
+            return None
+        return json.loads(row[0])
+
+    def list_task_kv_keys(self, *, task_id: str, prefix: str | None = None) -> list[str]:
+        q = "SELECT key FROM task_kv WHERE task_id=?"
+        params: list[object] = [task_id]
+        if prefix is not None:
+            q += " AND key LIKE ?"
+            params.append(f"{prefix}%")
+        q += " ORDER BY key ASC"
+        with self._conn() as conn:
+            rows = conn.execute(q, tuple(params)).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def append(self, event: Event) -> None:
+        safe_payload = redact_json(event.payload)
+        with self._conn() as conn:
+            cur = conn.execute(
                 "INSERT INTO events (ts, task_id, type, payload_json) VALUES (?, ?, ?, ?)",
                 (
                     event.ts.isoformat(),
                     event.task_id,
                     event.type,
-                    json.dumps(event.payload, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(safe_payload, separators=(",", ":"), ensure_ascii=False),
                 ),
             )
+            event_id = int(cur.lastrowid or 0)
+
+        # Best-effort JSONL append for streaming/ops. Never fail the primary path.
+        if self.jsonl_dir is not None:
+            try:
+                out_dir = self.jsonl_dir / event.task_id
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / "events.jsonl"
+
+                corr: dict[str, object] = {"task_id": event.task_id}
+                if isinstance(safe_payload, dict):
+                    for k in ["attempt", "proposal_key", "node_id", "kind", "gate"]:
+                        if k in safe_payload and safe_payload[k] is not None:
+                            corr[k] = safe_payload[k]
+
+                line_obj = {
+                    "event_id": event_id,
+                    "ts": event.ts.isoformat(),
+                    "task_id": event.task_id,
+                    "type": event.type,
+                    "correlation": corr,
+                    "payload": safe_payload,
+                }
+                with out_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(line_obj, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
 
     def list_event_types(self, task_id: str) -> list[str]:
         with self._conn() as conn:
@@ -114,6 +185,24 @@ class SQLiteEventLog:
         out: list[Event] = []
         for ts, tid, typ, payload_json in rows:
             out.append(Event(ts=datetime.fromisoformat(ts), task_id=tid, type=typ, payload=json.loads(payload_json)))
+        return out
+
+    def last_event_id(self, task_id: str) -> int:
+        with self._conn() as conn:
+            row = conn.execute("SELECT MAX(id) FROM events WHERE task_id=?", (task_id,)).fetchone()
+        return int(row[0] or 0)
+
+    def list_events_since(self, task_id: str, *, after_id: int, limit: int | None = None) -> list[tuple[int, Event]]:
+        q = "SELECT id, ts, task_id, type, payload_json FROM events WHERE task_id=? AND id>? ORDER BY id ASC"
+        params: list[object] = [task_id, int(after_id)]
+        if limit is not None:
+            q += " LIMIT ?"
+            params.append(limit)
+        with self._conn() as conn:
+            rows = conn.execute(q, tuple(params)).fetchall()
+        out: list[tuple[int, Event]] = []
+        for eid, ts, tid, typ, payload_json in rows:
+            out.append((int(eid), Event(ts=datetime.fromisoformat(ts), task_id=tid, type=typ, payload=json.loads(payload_json))))
         return out
 
     def list_tasks(self) -> list[Task]:

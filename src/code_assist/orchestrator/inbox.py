@@ -14,7 +14,7 @@ class ProposalInbox:
     def task_inbox(self, task_id: str) -> Path:
         return self.inbox_dir / task_id
 
-    def next_proposal(self, task_id: str, *, is_consumed) -> Optional[Tuple[str, Proposal, Path]]:
+    def next_proposal(self, task_id: str, *, is_consumed, prefix: str = "proposal-") -> Optional[Tuple[str, Proposal, Path]]:
         """
         Find the next proposal for a task.
 
@@ -24,7 +24,7 @@ class ProposalInbox:
         if not tdir.exists():
             return None
 
-        candidates = sorted(tdir.glob("proposal-*.json"))
+        candidates = sorted(tdir.glob(f"{prefix}*.json"))
         for proposal_path in candidates:
             proposal_key = proposal_path.stem  # e.g. proposal-0001
             if is_consumed(task_id, proposal_key):

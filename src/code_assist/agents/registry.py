@@ -6,6 +6,7 @@ from typing import Callable, Optional
 
 from code_assist.agents.base import WorkAgent
 from code_assist.agents.mock import MockAgent
+from code_assist.agents.hf_local import HFLocalAgent
 from code_assist.agents.openai_compat import OpenAICompatAgent
 
 
@@ -38,6 +39,7 @@ class AgentRegistry:
     def _load_builtins(self) -> None:
         self.register("mock", lambda _params: MockAgent(), source="builtin")
         self.register("openai_compat", lambda params: OpenAICompatAgent.from_env_or_params(params), source="builtin")
+        self.register("hf_local", lambda params: HFLocalAgent.from_params(params), source="builtin")
 
     def _load_plugins(self) -> None:
         try:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import hashlib
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,13 @@ from typing import Any
 
 from code_assist.agents.base import GeneratedProposal, WorkAgent
 from code_assist.orchestrator.models import Proposal
+from code_assist.orchestrator.budget import (
+    assert_within_daily_budget,
+    BudgetExceeded,
+    estimate_cost_usd,
+    estimate_tokens_from_text,
+    record_spend,
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +47,9 @@ class OpenAICompatAgent(WorkAgent):
 
     @classmethod
     def from_env(cls) -> "OpenAICompatAgent":
+        enabled = os.environ.get("CODE_ASSIST_OPENAI_ENABLED", "").strip().lower()
+        if enabled in {"0", "false", "no", "off"}:
+            raise RuntimeError("OpenAI is disabled (set openai.enabled=true in config.yml or CODE_ASSIST_OPENAI_ENABLED=1)")
         base_url = os.environ.get("CODE_ASSIST_OPENAI_BASE_URL", "https://api.openai.com").rstrip("/")
         api_key = os.environ.get("CODE_ASSIST_OPENAI_API_KEY", "")
         if not api_key:
@@ -54,6 +65,7 @@ class OpenAICompatAgent(WorkAgent):
         Create from params with env fallback.
 
         Supported params:
+        - openai_enabled / enabled (true/false)
         - base_url
         - api_key
         - model
@@ -61,6 +73,9 @@ class OpenAICompatAgent(WorkAgent):
         - max_tokens
         - timeout_seconds
         """
+        enabled = (params.get("openai_enabled") or params.get("enabled") or os.environ.get("CODE_ASSIST_OPENAI_ENABLED", "")).strip().lower()
+        if enabled in {"0", "false", "no", "off"}:
+            raise RuntimeError("OpenAI is disabled (set openai.enabled=true in config.yml or CODE_ASSIST_OPENAI_ENABLED=1)")
         base_url = params.get("base_url") or os.environ.get("CODE_ASSIST_OPENAI_BASE_URL", "https://api.openai.com")
         api_key = params.get("api_key") or os.environ.get("CODE_ASSIST_OPENAI_API_KEY", "")
         if not api_key:
@@ -102,6 +117,16 @@ class OpenAICompatAgent(WorkAgent):
             "}\n"
         )
 
+    @property
+    def kernel_version(self) -> str:
+        # Include model + prompt version.
+        return f"openai_compat:{self.config.model}:prompt-v1"
+
+    @property
+    def prompt_hash(self) -> str:
+        p = self._kernel_prompt().encode("utf-8")
+        return hashlib.sha256(p).hexdigest()[:16]
+
     def _extract_json(self, s: str) -> dict[str, Any]:
         s = s.strip()
         if s.startswith("{") and s.endswith("}"):
@@ -136,6 +161,17 @@ class OpenAICompatAgent(WorkAgent):
         attempt: int,
     ) -> GeneratedProposal:
         pack_text = Path(context_pack_path).read_text(encoding="utf-8")
+        # Budget pre-check (best-effort estimate).
+        try:
+            db_path = repo_root / ".code_assist" / "db.sqlite3"
+            est_in = estimate_tokens_from_text(self._kernel_prompt() + pack_text)
+            est_out = int(self.config.max_tokens)
+            est_cost = estimate_cost_usd(model=self.config.model, input_tokens=est_in, output_tokens=est_out)
+            assert_within_daily_budget(db_path=db_path, additional_usd_estimate=est_cost)
+        except BudgetExceeded:
+            raise
+        except Exception:
+            pass
         payload = {
             "model": self.config.model,
             "temperature": self.config.temperature,
@@ -158,6 +194,17 @@ class OpenAICompatAgent(WorkAgent):
         }
         url = f"{self.config.base_url}/v1/chat/completions"
         resp = self._post(url, payload)
+        # Record spend if usage is available.
+        try:
+            db_path = repo_root / ".code_assist" / "db.sqlite3"
+            usage = resp.get("usage") if isinstance(resp, dict) else None
+            if isinstance(usage, dict):
+                in_tok = int(usage.get("prompt_tokens") or 0)
+                out_tok = int(usage.get("completion_tokens") or 0)
+                cost = estimate_cost_usd(model=self.config.model, input_tokens=in_tok, output_tokens=out_tok)
+                record_spend(db_path=db_path, provider="openai_compat", model=self.config.model, input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost)
+        except Exception:
+            pass
         content = resp["choices"][0]["message"]["content"]
         obj = self._extract_json(content)
 

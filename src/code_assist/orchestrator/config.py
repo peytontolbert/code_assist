@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+import importlib.resources as ilr
+
+try:
+    import yaml  # type: ignore
+except Exception:  # pragma: no cover
+    yaml = None
+
+
+class OpenAISettings(BaseModel):
+    # Master switch for using OpenAI-compatible agents/planners.
+    # When false, the orchestrator will not route to OpenAI even if keys are present.
+    enabled: bool = False
+    base_url: str = "https://api.openai.com"
+    api_key: str = ""
+    model: str = "gpt-4o-mini"
+    temperature: float = 0.0
+    max_tokens: int = 1400
+    timeout_seconds: int = 120
+    # {"model": {"input_per_1m": 0.15, "output_per_1m": 0.60}}
+    price_table: dict[str, dict[str, float]] = Field(default_factory=dict)
+
+
+class HFLocalSettings(BaseModel):
+    # Prefer an available model in /data/checkpoints by default.
+    model_id: str = "meta-llama/Llama-3.2-3B-Instruct"
+    cache_dir: str = "/data/checkpoints"
+    local_files_only: bool = True
+    device: str | None = None  # "cpu" | "cuda" | "auto"
+    max_new_tokens: int = 512
+    temperature: float = 0.2
+
+
+class RoutingSettings(BaseModel):
+    preferred_agents: list[str] = Field(default_factory=lambda: ["openai_compat", "hf_local", "mock"])
+
+
+class DomainKnowledgeSettings(BaseModel):
+    """
+    Opt-in domain knowledge injection into context packs.
+
+    Purpose: make the "oracle"/agent grounded in repo-local specs/ADRs/design docs and
+    dependency manifests (without requiring network access).
+    """
+
+    enabled: bool = False
+    # Globs are matched against git-tracked relative paths (POSIX).
+    include_globs: list[str] = Field(
+        default_factory=lambda: [
+            "docs/**/*.md",
+            "spec/**/*.md",
+            "adr/**/*.md",
+            "adrs/**/*.md",
+            "design/**/*.md",
+            "rfc/**/*.md",
+            "README.md",
+        ]
+    )
+    # Small set of "pinned" docs included regardless of retrieval score.
+    always_include_globs: list[str] = Field(default_factory=lambda: ["docs/spec/**/*.md", "spec/**/*.md", "README.md"])
+    tracked_only: bool = True
+    include_dependency_manifests: bool = True
+    # Hard caps to keep context packs (and thus prompts) bounded.
+    max_files: int = 25
+    max_file_bytes: int = 120_000
+    top_k_snippets: int = 8
+    max_excerpt_chars: int = 4000
+
+
+class OracleConfidenceSettings(BaseModel):
+    """
+    Oracle Confidence Model (OCM) policy settings.
+
+    The orchestrator computes a confidence score and can optionally enforce a minimum threshold.
+    """
+
+    enabled: bool = True
+    minimum_required: float = 0.0
+
+
+class OracleCoverageBudgetSettings(BaseModel):
+    """
+    "Coverage as a contract" budgets.
+
+    These are best-effort and enforced at the orchestrator level: a task can FAIL even if gates PASS
+    when coverage is too thin.
+    """
+
+    enabled: bool = True
+    min_acceptance_blocks: int = 0
+    min_invariant_blocks: int = 0
+    min_golden_trace_cases: int = 0
+    min_differential_cases: int = 0
+    min_fuzz_iterations: int = 0
+    # Optional placeholder for future coverage threshold enforcement (not all repos provide coverage tooling).
+    coverage_threshold: float | None = None
+    critical_module_globs: list[str] = Field(default_factory=list)
+
+
+class LearningValueSchedulerSettings(BaseModel):
+    """
+    Learning Value Scheduler (LVS) settings.
+
+    When enabled, verification gates within a profile are scheduled (re-ordered) based on
+    expected information gain vs cost (instead of FIFO), and guided by oracle coverage/confidence
+    requirements plus evaluation (time) budgets.
+    """
+
+    enabled: bool = True
+    # Recent verification PASS runs required before running "soak-like" gates (soak/dast/perf/fuzz).
+    stable_passes_before_soak: int = 1
+    # How many recent verification events to scan for gate stats.
+    history_limit: int = 200
+
+
+class StucknessGuardrailSettings(BaseModel):
+    """
+    "Stuckness" governor: detect stagnation in repair loops and enforce an escalation ladder.
+    """
+
+    enabled: bool = True
+
+    # --- Triggers ---
+    # N consecutive attempts with the same failure signature => stuck.
+    same_failure_signature_attempts: int = 3
+    # N consecutive attempts without confidence improvement (>= epsilon) => stuck.
+    confidence_plateau_attempts: int = 3
+    confidence_epsilon: float = 0.01
+    # N consecutive attempts without new "evidence" (tests/spec/oracle coverage growth) => stuck.
+    no_new_evidence_attempts: int = 3
+    # N consecutive attempts with flake signals => stuck.
+    flake_streak_attempts: int = 3
+
+    # --- Enforcements (ladder) ---
+    # When stuck, require a regression test or spec patch before applying another "code-only" patch.
+    require_evidence_patch: bool = True
+    # When stuck, cap maximum patch churn (adds+dels). None disables.
+    stuck_max_loc_delta: int | None = 400
+    # After this many stuck detections, block for human input.
+    ask_human_after_stuck_events: int = 2
+    # After this many stuck detections, force a stronger model (if available/allowed).
+    escalate_model_after_stuck_events: int = 1
+
+
+class CodeAssistConfig(BaseModel):
+    daily_budget_usd: float = 10.0
+    openai: OpenAISettings = Field(default_factory=OpenAISettings)
+    hf_local: HFLocalSettings = Field(default_factory=HFLocalSettings)
+    routing: RoutingSettings = Field(default_factory=RoutingSettings)
+    domain_knowledge: DomainKnowledgeSettings = Field(default_factory=DomainKnowledgeSettings)
+    oracle_confidence: OracleConfidenceSettings = Field(default_factory=OracleConfidenceSettings)
+    oracle_coverage: OracleCoverageBudgetSettings = Field(default_factory=OracleCoverageBudgetSettings)
+    lvs: LearningValueSchedulerSettings = Field(default_factory=LearningValueSchedulerSettings)
+    stuckness: StucknessGuardrailSettings = Field(default_factory=StucknessGuardrailSettings)
+
+    @classmethod
+    def default_config(cls) -> "CodeAssistConfig":
+        return cls()
+
+    def to_json(self) -> str:
+        return json.dumps(self.model_dump(mode="json"), indent=2)
+
+
+def _candidate_paths(repo_root: Path) -> list[Path]:
+    env_path = os.environ.get("CODE_ASSIST_CONFIG_PATH", "").strip()
+    out: list[Path] = []
+    if env_path:
+        out.append(Path(env_path))
+    out.append(repo_root / ".code_assist" / "config.yml")
+    out.append(repo_root / ".code_assist" / "config.yaml")
+    out.append(repo_root / ".code_assist" / "config.json")
+    out.append(Path.home() / ".config" / "code_assist" / "config.json")
+    out.append(Path.home() / ".config" / "code_assist" / "config.yml")
+    out.append(Path.home() / ".config" / "code_assist" / "config.yaml")
+    return out
+
+
+def _global_candidate_paths() -> list[Path]:
+    """
+    Global "universal" config locations (not repo-specific).
+    """
+    env_path = os.environ.get("CODE_ASSIST_CONFIG_PATH", "").strip()
+    out: list[Path] = []
+    if env_path:
+        out.append(Path(env_path))
+    out.append(Path.home() / ".config" / "code_assist" / "config.yml")
+    out.append(Path.home() / ".config" / "code_assist" / "config.yaml")
+    out.append(Path.home() / ".config" / "code_assist" / "config.json")
+    return out
+
+
+def _packaged_default_config_text() -> str | None:
+    """
+    Default config template shipped with the installed package.
+    """
+    try:
+        return ilr.files("code_assist.resources").joinpath("default_config.yml").read_text(encoding="utf-8")
+    except Exception:
+        return None
+
+
+def load_config(repo_root: Path) -> tuple[CodeAssistConfig, Path | None]:
+    """
+    Load the first config.json that exists from:
+    - $CODE_ASSIST_CONFIG_PATH
+    - <repo>/.code_assist/config.yml|config.yaml|config.json
+    - ~/.config/code_assist/config.yml|config.yaml|config.json
+    """
+    for p in _candidate_paths(repo_root):
+        try:
+            if p.exists():
+                if p.suffix.lower() in {".yml", ".yaml"}:
+                    if yaml is None:
+                        raise RuntimeError("PyYAML is not installed (required to read config.yml)")
+                    obj = yaml.safe_load(p.read_text(encoding="utf-8"))
+                else:
+                    obj = json.loads(p.read_text(encoding="utf-8"))
+                return CodeAssistConfig.model_validate(obj), p
+        except Exception:
+            continue
+    return CodeAssistConfig.default_config(), None
+
+
+def ensure_repo_config(repo_root: Path) -> Path:
+    """
+    Ensure <repo>/.code_assist/config.yml exists.
+
+    If no repo config exists yet and a global config exists (e.g. ~/.config/code_assist/config.yml),
+    seed the repo config from the global config. Otherwise, write defaults.
+    """
+    cfg_dir = repo_root / ".code_assist"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    repo_yml = cfg_dir / "config.yml"
+    repo_yaml = cfg_dir / "config.yaml"
+    repo_json = cfg_dir / "config.json"
+    if repo_yml.exists():
+        return repo_yml
+    if repo_yaml.exists():
+        return repo_yaml
+    if repo_json.exists():
+        return repo_json
+
+    # Seed from global config if present.
+    for src in _global_candidate_paths():
+        try:
+            if src.exists() and src.is_file():
+                dst = cfg_dir / src.name
+                # Prefer YAML in-repo if possible.
+                if src.suffix.lower() == ".json" and yaml is not None:
+                    obj = json.loads(src.read_text(encoding="utf-8"))
+                    dst = cfg_dir / "config.yml"
+                    dst.write_text(yaml.safe_dump(obj, sort_keys=False), encoding="utf-8")
+                    return dst
+                dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+                return dst
+        except Exception:
+            continue
+
+    # Fall back to defaults.
+    if yaml is not None:
+        tmpl = _packaged_default_config_text()
+        if tmpl and tmpl.strip():
+            # Validate template against current schema; if invalid, fall back to model defaults.
+            try:
+                obj = yaml.safe_load(tmpl)
+                CodeAssistConfig.model_validate(obj)
+                repo_yml.write_text(tmpl.rstrip() + "\n", encoding="utf-8")
+                return repo_yml
+            except Exception:
+                pass
+
+    cfg = CodeAssistConfig.default_config().model_dump(mode="json")
+    if yaml is None:
+        repo_json.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return repo_json
+    repo_yml.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return repo_yml
+
+

@@ -22,6 +22,22 @@ class WorkAgent(ABC):
 
     name: str
 
+    @property
+    def kernel_version(self) -> str:
+        """
+        Version string for the agent's "kernel" (prompt/template/logic).
+
+        Used for prompt/kernel versioning in persistent logs.
+        """
+        return "unknown"
+
+    @property
+    def prompt_hash(self) -> str | None:
+        """
+        Optional stable fingerprint of the effective prompt/template.
+        """
+        return None
+
     @abstractmethod
     def propose_fix(
         self,

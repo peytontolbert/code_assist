@@ -1,0 +1,13 @@
+{
+  "framework": "SOC2",
+  "controls": [
+    {
+      "control_id": "CC6.1",
+      "description": "Logical access controls evidence (placeholder template)",
+      "required_paths": ["evidence/soc2/cc6_1.txt"],
+      "optional": false
+    }
+  ]
+}
+
+

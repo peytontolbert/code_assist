@@ -54,4 +54,25 @@ routing:
   preferred_agents: ["openai_compat", "hf_local", "mock"]
 ```
 
+### Domain knowledge (repo-authored docs)
+
+`domain_knowledge` controls **repo-tracked** documentation/spec grounding that is injected into context packs (and now also into planner prompts via the planning context pack).
+
+- It is intended for docs that **live in the repository** (e.g. `docs/`, `spec/`, ADRs/RFCs, `README.md`).
+- It is bounded (max files/bytes/excerpts) to keep prompts deterministic and small.
+
+### Orchestrator docs (AI-generated, self-produced)
+
+`orchestrator_docs` is a separate channel for **orchestrator-generated** docs/specs/notes stored under `.code_assist/` (not git-tracked).
+
+This avoids mixing “repo truth” with “AI-produced internal notes” while still letting the system use self-produced knowledge in future context packs/plans.
+
+### Planning search phase (optional)
+
+`planning_search` enables a **planner-proposed search phase**:
+
+- the planner proposes a few search patterns
+- the orchestrator executes bounded, read-only searches (deterministic + auditable)
+- results are embedded into `planning_context_pack.json` before the final plan is proposed
+
 

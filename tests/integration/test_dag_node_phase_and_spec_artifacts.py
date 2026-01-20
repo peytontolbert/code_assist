@@ -73,6 +73,9 @@ def test_run_task_dag_writes_node_specs_decisions_and_phase_events(tmp_path: Pat
     # Task-level learning artifact should always exist.
     learning = repo / ".code_assist" / "artifacts" / task.task_id / "learning.json"
     assert learning.exists()
+    # Compatibility alias requested by stabilizer contracts.
+    learn = repo / ".code_assist" / "artifacts" / task.task_id / "learn.json"
+    assert learn.exists()
 
     # Node spec artifacts should exist for each node.
     spec_docs = repo / ".code_assist" / "artifacts" / task.task_id / "specs" / "docs.json"
@@ -90,5 +93,17 @@ def test_run_task_dag_writes_node_specs_decisions_and_phase_events(tmp_path: Pat
     evs = orch.log.list_events(task.task_id, limit=500)
     phase_with_node = [e for e in evs if e.type in {"PHASE_STARTED", "PHASE_ENDED"} and (e.payload or {}).get("node_id")]
     assert phase_with_node, "expected node-scoped PHASE_* events"
+
+    # If any proposal was applied, we should also have a machine-readable observation delta JSON artifact.
+    applied = [e for e in evs if e.type == "PROPOSAL_APPLIED"]
+    if applied:
+        paths = []
+        for e in applied:
+            p = e.payload or {}
+            if isinstance(p, dict) and p.get("observation_delta_json"):
+                paths.append(str(p.get("observation_delta_json")))
+        assert paths, "expected at least one observation_delta_json path in PROPOSAL_APPLIED payloads"
+        for p in paths:
+            assert Path(p).exists(), f"observation_delta_json missing on disk: {p}"
 
 

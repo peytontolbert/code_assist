@@ -27,6 +27,7 @@ class MockPlannerAgent(PlanAgent):
         task_type: str,
         verify_profile: str,
         max_repairs: int,
+        planning_context_pack_path: Path | None = None,
     ) -> GeneratedPlan:
         plan = TaskPlan(
             task_id=task_id,

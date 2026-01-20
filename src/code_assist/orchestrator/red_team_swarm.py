@@ -203,6 +203,15 @@ def scan_dependency_confusion(repo_root: Path) -> dict[str, object]:
 
 def build_new_file_unified_diff(relpath: str, content: str) -> str:
     relpath = relpath.replace("\\", "/").lstrip("/")
+    # Defense-in-depth: prevent path traversal / absolute-ish paths in patch output.
+    parts = [p for p in relpath.split("/") if p not in {"", "."}]
+    safe_parts: list[str] = []
+    for p in parts:
+        if p == "..":
+            safe_parts.append("_")
+        else:
+            safe_parts.append(p)
+    relpath = "/".join(safe_parts) or "x"
     lines = (content or "").splitlines()
     # Ensure trailing newline for patch readability.
     if not content.endswith("\n"):

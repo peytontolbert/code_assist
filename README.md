@@ -22,12 +22,60 @@ python -m pip install -e '.[dev]'
 pytest
 ```
 
+## Testing (tips)
+
+- **Run fast unit tests**:
+
+```bash
+pytest tests/unit
+```
+
+- **Run by marker**:
+
+```bash
+pytest -m "not e2e"
+```
+
+- **Optional-dependency tests**:
+  - Dashboard/API tests skip unless you install `.[ui]`
+  - Local HF agent tests may require `.[hf]` (and a compatible `torch`)
+
+Full details: `docs/development/TESTING.md`
+
+## Dashboard (FastAPI, optional)
+
+If you want a simple UI (running on the same machine as `code-assist`), you can run the optional FastAPI dashboard.
+
+```bash
+python -m pip install -e '.[ui]'
+python -m code_assist.ui.fastapi_dashboard --host 127.0.0.1 --port 8787
+```
+
+Optionally seed an initial repo at startup:
+
+```bash
+python -m code_assist.ui.fastapi_dashboard --repo /path/to/git/repo --host 127.0.0.1 --port 8787
+```
+
+If the dashboard is running on a remote machine, you can view it locally via SSH port-forward:
+
+```bash
+ssh -L 8787:127.0.0.1:8787 user@remote
+```
+
+Then open `http://127.0.0.1:8787`. More details: `docs/reference/DASHBOARD.md`.
+
 ## Docs
 
-- `docs/CONFIG.md` (central config, `config.yml`)
-- `docs/BUDGET.md` (daily budget + spend tracking)
-- `docs/AGENTS.md` (OpenAI + local HF)
-- `docs/CLI.md` (CLI reference)
+- `docs/reference/CONFIG.md` (central config, `config.yml`)
+- `docs/reference/BUDGET.md` (daily budget + spend tracking)
+- `docs/reference/AGENTS.md` (OpenAI + local HF)
+- `docs/reference/CLI.md` (CLI reference)
+- `docs/reference/DASHBOARD.md` (optional FastAPI dashboard)
+- `docs/development/TESTING.md` (how to test + coverage)
+- `docs/architecture/ARCHITECTURE.md` (high-level architecture + invariants)
+- `docs/operations/OPERATIONS.md` (ops/runbooks: pruning, backups, CI patterns)
+- `SECURITY.md` (security posture + disclosure)
 
 ## CLI (WIP)
 

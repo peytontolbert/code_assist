@@ -22,7 +22,7 @@ routing:
   preferred_agents: ["openai_compat", "hf_local", "mock"]
 
 domain_knowledge:
-  enabled: false
+  enabled: true
   include_globs:
     - "docs/**/*.md"
     - "spec/**/*.md"
@@ -41,6 +41,21 @@ domain_knowledge:
   max_file_bytes: 120000
   top_k_snippets: 8
   max_excerpt_chars: 4000
+
+orchestrator_docs:
+  enabled: true
+  # AI-generated docs/specs stored under .code_assist/ (not git-tracked).
+  root_dir: ".code_assist/orchestrator_docs"
+  include_globs: ["**/*.md", "**/*.txt", "**/*.json"]
+  max_files: 15
+  max_file_bytes: 120000
+  max_excerpt_chars: 4000
+
+planning_search:
+  enabled: false
+  max_patterns: 8
+  max_hits_per_pattern: 50
+  timeout_seconds: 8
 
 oracle_confidence:
   enabled: true

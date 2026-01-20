@@ -22,7 +22,7 @@ def _init_demo_repo(repo: Path) -> None:
     _run(["git", "config", "user.name", "Test User"], repo)
     _write(repo / "demo" / "__init__.py", "")
     _write(repo / "demo" / "math.py", "def add(a: int, b: int) -> int:\n    return a - b\n")
-    _write(repo / "tests" / "test_math.py", "from demo.math import add\n\ndef test_add():\n    assert add(2, 3) == 5\n")
+    _write(repo / "tests" / "test_math.py", "from demo.math import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n")
     _run(["git", "add", "-A"], repo)
     _run(["git", "commit", "-m", "initial"], repo)
 

@@ -1,0 +1,157 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>code-assist</title>
+    <link rel="stylesheet" href="/assets/dashboard.css" />
+    <script src="/assets/dashboard.js" defer></script>
+    <!-- Optional Monaco Editor (VSCode core). If it fails to load (offline / blocked), we fall back gracefully. -->
+    <script>
+      window.__MONACO_CDN = 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min';
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/loader.js"></script>
+  </head>
+  <body>
+    <div id="toolbar">
+      <div style="font-weight: 900;">code-assist</div>
+      <span class="pill">dashboard</span>
+      <div class="sep"></div>
+      <button class="btn secondary small" onclick="toggleSidebar()">Sidebar</button>
+      <button class="btn secondary small" onclick="toggleChat()">Chat</button>
+      <div class="sep"></div>
+      <button class="btn small" onclick="runNow()">Run</button>
+      <button class="btn danger small" onclick="stopNow()">Stop</button>
+      <button class="btn secondary small" onclick="showDiff()">Diff</button>
+      <div class="sep"></div>
+      <span class="toggle" id="tog_auto" aria-pressed="false" onclick="toggleSetting('auto_accept')">Auto-accept</span>
+      <span class="toggle" id="tog_voice" aria-pressed="false" onclick="toggleSetting('voice_mode')">Voice</span>
+      <span class="toggle" id="tog_risk" aria-pressed="false" onclick="toggleSetting('enable_risk_bundles')">Risk Bundles</span>
+      <div style="flex: 1;"></div>
+      <div class="muted mono" id="toolbar_status">loading…</div>
+    </div>
+
+    <div id="ide">
+      <div id="sidebar">
+        <div class="panelHeader">
+          <div>
+            <div class="sectionTitle">Sidebar</div>
+            <div class="muted mono" id="workspace_root">—</div>
+          </div>
+          <div class="row">
+            <button class="btn secondary small" onclick="refreshWorkspace()">Refresh</button>
+          </div>
+        </div>
+        <div id="sidebarTabs">
+          <div class="tab" aria-selected="true" id="sidebarTab_workspace" onclick="selectSidebarTab('workspace')">Workspace</div>
+          <div class="tab" aria-selected="false" id="sidebarTab_tasks" onclick="selectSidebarTab('tasks')">Tasks</div>
+        </div>
+        <div class="panelBody">
+          <div id="sidebarPanel_workspace">
+            <div class="sectionTitle">Workspace</div>
+            <ul class="tree mono" id="file_tree"></ul>
+            <div style="height: 12px;"></div>
+            <div class="sectionTitle">Projects</div>
+            <div class="row" style="margin-top: 8px;">
+              <input id="project_path" placeholder="e.g. /data/my-repo" style="flex: 1; min-width: 180px;" />
+              <button class="btn secondary small" onclick="openFolderPicker()">Browse</button>
+              <button class="btn secondary small" onclick="addProject()">Add</button>
+              <button class="btn secondary small" id="restore_recent" onclick="restoreRecentProjects()">Restore recent</button>
+              <button class="btn secondary small" id="clear_recent" onclick="clearRecentProjects()">Clear recent</button>
+            </div>
+            <div id="recent_projects" class="recentProjects"></div>
+            <div class="row" style="margin-top: 8px;">
+              <select id="project_select" style="flex: 1; min-width: 220px;" onchange="onProjectChanged()"></select>
+              <button class="btn secondary small" onclick="refreshAll()">Refresh</button>
+            </div>
+          </div>
+
+          <div id="sidebarPanel_tasks" style="display:none;">
+            <div class="sectionTitle">Tasks</div>
+            <div class="row" style="margin-top: 8px;">
+              <input id="objective" placeholder="Objective" style="flex: 1; min-width: 180px;" />
+              <select id="task_type">
+                <option value="bugfix">bugfix</option>
+                <option value="refactor">refactor</option>
+                <option value="migration">migration</option>
+                <option value="chore">chore</option>
+              </select>
+              <button class="btn small" onclick="createTask()">Create</button>
+            </div>
+            <div id="tasks"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="resizer_sidebar" class="resizer" title="Drag to resize"></div>
+
+      <div id="main">
+        <div id="tabs"></div>
+        <div id="editor">
+          <div class="emptyState">
+            Select a task, then click a file in the workspace tree to open it here. Use <b>Diff</b> to view the task branch diff.
+          </div>
+        </div>
+      </div>
+
+      <div id="resizer_chat" class="resizer" title="Drag to resize"></div>
+
+      <div id="chat">
+        <div class="panelHeader">
+          <div>
+            <div class="sectionTitle" id="chat_title">Chat</div>
+            <div class="muted mono" id="task_meta">Select a task</div>
+          </div>
+          <div class="row">
+            <button class="btn secondary small" onclick="resetEvents()">Reset Events</button>
+          </div>
+        </div>
+        <div id="chatTabs">
+          <div class="tab" aria-selected="true" id="chatTab_chat" onclick="selectChatTab('chat')">Chat</div>
+          <div class="tab" aria-selected="false" id="chatTab_events" onclick="selectChatTab('events')">Events</div>
+        </div>
+        <div id="chatBody">
+          <div id="chatMessages"></div>
+          <pre id="events" class="mono" style="display:none; height: 100%;"></pre>
+        </div>
+        <div id="chatInput">
+          <div id="chatContext" class="chatContext" style="display:none;"></div>
+          <textarea id="chatText" rows="3" placeholder="Message… (stored as TASK_MESSAGE events)"></textarea>
+          <button class="btn small" id="chatSendBtn" onclick="sendChat()">Send</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="statusbar">
+      <div class="mono" id="statusLeft">—</div>
+      <div class="mono" id="statusRight"><span class="pill" id="event_cursor">after_id=0</span></div>
+    </div>
+
+    <div id="fs_modal" class="modalOverlay" onclick="if (event.target === this) hideModal()">
+      <div class="modal" role="dialog" aria-modal="true">
+        <div class="modalHeader">
+          <div>
+          <div class="modalTitle">Select a folder (rooted at server-configured root)</div>
+            <div class="muted mono" id="fs_selected">/data</div>
+          </div>
+          <div class="row">
+            <button class="btn secondary" id="fs_up">Up</button>
+            <button class="btn secondary" onclick="hideModal()">Close</button>
+          </div>
+        </div>
+        <div class="modalBody">
+          <div class="crumbs" id="fs_crumbs"></div>
+          <div class="fsList" id="fs_list"></div>
+          <div class="fsFooter">
+            <div class="muted">Pick the repo folder (must be a git repo/worktree).</div>
+            <div class="row">
+              <button class="btn secondary" onclick="chooseFolder()">Use this folder</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
+
+

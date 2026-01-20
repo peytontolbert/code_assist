@@ -28,18 +28,24 @@ def test_task_messages_are_included_in_context_pack(tmp_path: Path) -> None:
     log = SQLiteEventLog(db)
     log.ensure_schema()
     task = Task(task_id="T-0001", objective="docs", task_type="bugfix")
-    log.append(Event(task_id=task.task_id, type="TASK_MESSAGE", payload={"role": "user", "content": "Please update docs/CLI.md"}))
+    log.append(
+        Event(
+            task_id=task.task_id,
+            type="TASK_MESSAGE",
+            payload={"role": "user", "content": "Please update docs/reference/CLI.md"},
+        )
+    )
 
     compiler = ContextPackCompiler(repo, artifacts, profiles)
     path = compiler.compile(
         task=task,
         verify_profile="default",
         failure_bundle={"verdict": {"primary_error": None, "log_refs": []}},
-        chat_history=[{"role": "user", "content": "Please update docs/CLI.md"}],
+        chat_history=[{"role": "user", "content": "Please update docs/reference/CLI.md"}],
         worktree=repo,
     )
     pack = json.loads(path.read_text(encoding="utf-8"))
     assert "chat_history" in pack
-    assert pack["chat_history"] and pack["chat_history"][0]["content"] == "Please update docs/CLI.md"
+    assert pack["chat_history"] and pack["chat_history"][0]["content"] == "Please update docs/reference/CLI.md"
 
 

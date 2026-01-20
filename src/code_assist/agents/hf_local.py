@@ -143,20 +143,37 @@ class HFLocalAgent(WorkAgent):
             inputs = {k: v.to(model.device) for k, v in inputs.items()}
 
         temp = float(self.config.temperature)
-        gen_kwargs: dict[str, Any] = {
-            "max_new_tokens": int(self.config.max_new_tokens),
-        }
+        gen_kwargs: dict[str, Any] = {"max_new_tokens": int(self.config.max_new_tokens)}
         # transformers requires temperature>0 when sampling; when temp<=0, switch to greedy decoding.
         if temp > 0.0:
             gen_kwargs["do_sample"] = True
             gen_kwargs["temperature"] = temp
         else:
             gen_kwargs["do_sample"] = False
-            # Some models ship generation_config with temperature=0.0 which transformers rejects
-            # regardless of do_sample. Override to a safe value for greedy decoding.
+            # Some models ship generation_config with temperature=0.0; keep a safe positive value even for greedy.
+            # NOTE: We still prefer greedy decoding in this branch (do_sample=False).
             gen_kwargs["temperature"] = 1.0
 
-        gen = model.generate(**inputs, **gen_kwargs)
+        def _force_greedy_kwargs() -> dict[str, Any]:
+            # Be extra defensive: some transformers versions validate temperature even when a model's own
+            # generation_config is inconsistent. Force a consistent greedy configuration.
+            try:
+                if hasattr(model, "generation_config") and model.generation_config is not None:
+                    setattr(model.generation_config, "do_sample", False)
+                    setattr(model.generation_config, "temperature", 1.0)
+            except Exception:
+                pass
+            return {"max_new_tokens": int(self.config.max_new_tokens), "do_sample": False, "temperature": 1.0}
+
+        try:
+            gen = model.generate(**inputs, **gen_kwargs)
+        except Exception as e:
+            msg = str(e)
+            # Common HF error when temperature=0.0 is combined with sampling (often via model generation_config).
+            if "temperature" in msg and "do_sample" in msg and "greedy" in msg:
+                gen = model.generate(**inputs, **_force_greedy_kwargs())
+            else:
+                raise
         out = tokenizer.decode(gen[0], skip_special_tokens=True)
         obj = self._extract_json(out)
 

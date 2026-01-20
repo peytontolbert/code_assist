@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import subprocess
+import hashlib
 from pathlib import PurePosixPath
 from pathlib import Path
 from typing import Any, Optional
@@ -12,7 +13,7 @@ from code_assist.orchestrator.git_ops import git
 from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 from code_assist.orchestrator.models import PlanNode, Task, TaskPlan
 from code_assist.orchestrator.redaction import redact_json
-from code_assist.orchestrator.config import DomainKnowledgeSettings
+from code_assist.orchestrator.config import DomainKnowledgeSettings, OrchestratorDocsSettings
 from code_assist.orchestrator.adr_rfc import build_adr_index
 from code_assist.retrieval.indexer import RepoIndexer
 from code_assist.retrieval.retriever import RepoRetriever
@@ -27,12 +28,14 @@ class ContextPackCompiler:
         *,
         knowledge: SQLiteKnowledgeStore | None = None,
         domain_knowledge: DomainKnowledgeSettings | None = None,
+        orchestrator_docs: OrchestratorDocsSettings | None = None,
     ):
         self.repo = repo
         self.artifacts_dir = artifacts_dir
         self.profiles_dir = profiles_dir
         self.knowledge = knowledge
         self.domain_knowledge = domain_knowledge or DomainKnowledgeSettings()
+        self.orchestrator_docs = orchestrator_docs or OrchestratorDocsSettings()
         self._indexer = RepoIndexer(store=knowledge) if knowledge is not None else None
         self._retriever = RepoRetriever(store=knowledge) if knowledge is not None else None
 
@@ -46,6 +49,9 @@ class ContextPackCompiler:
         worktree: Optional[Path] = None,
         plan: TaskPlan | None = None,
         node: PlanNode | None = None,
+        pack_kind: str = "execution",
+        out_name: str = "context_pack.json",
+        planner_search: dict[str, Any] | None = None,
     ) -> Path:
         """
         Deterministic 'context pack' artifact.
@@ -147,7 +153,7 @@ class ContextPackCompiler:
                     out.append(rel)
             return out
 
-        # --- Domain knowledge (opt-in) ---
+        # --- Domain knowledge (repo-authored; opt-in) ---
         dk = self.domain_knowledge
         dk_artifacts: dict[str, Any] = {
             "enabled": bool(getattr(dk, "enabled", False)),
@@ -357,6 +363,69 @@ class ContextPackCompiler:
                 if dk.enabled:
                     dk_artifacts["errors"].append("domain_knowledge_failed")
 
+        # --- Orchestrator-generated docs/specs (AI-produced; not git-tracked) ---
+        od = self.orchestrator_docs
+        orch_docs: dict[str, Any] = {
+            "enabled": bool(getattr(od, "enabled", False)),
+            "config": od.model_dump(mode="json"),
+            "docs": [],
+            "errors": [],
+        }
+        if bool(getattr(od, "enabled", False)):
+            try:
+                root = Path(str(getattr(od, "root_dir", ".code_assist/orchestrator_docs")))
+                if not root.is_absolute():
+                    root = (self.repo / root).resolve()
+                if root.exists() and root.is_dir():
+                    include_globs = list(getattr(od, "include_globs", []) or [])
+                    max_files = int(getattr(od, "max_files", 15))
+                    max_file_bytes = int(getattr(od, "max_file_bytes", 120_000))
+                    max_excerpt = int(getattr(od, "max_excerpt_chars", 4000))
+
+                    # Deterministic enumeration: sort by relative path.
+                    files: list[Path] = sorted([p for p in root.rglob("*") if p.is_file()], key=lambda p: str(p))
+
+                    def _glob_match(abs_path: Path) -> bool:
+                        if not include_globs:
+                            return True
+                        try:
+                            rel = str(abs_path.relative_to(root).as_posix())
+                        except Exception:
+                            rel = abs_path.name
+                        pos = PurePosixPath(rel)
+                        for g in include_globs:
+                            gg = (g or "").strip()
+                            if not gg:
+                                continue
+                            try:
+                                if pos.match(gg):
+                                    return True
+                            except Exception:
+                                continue
+                        return False
+
+                    picked: list[Path] = []
+                    for p in files:
+                        if not _glob_match(p):
+                            continue
+                        try:
+                            if int(p.stat().st_size) > max_file_bytes:
+                                continue
+                        except Exception:
+                            continue
+                        picked.append(p)
+                        if len(picked) >= max_files:
+                            break
+
+                    for p in picked:
+                        try:
+                            rel = str(p.relative_to(self.repo).as_posix())
+                        except Exception:
+                            rel = str(p)
+                        orch_docs["docs"].append({"path": rel, "excerpt": _read_excerpt(abs_path=p, max_chars=max_excerpt)})
+            except Exception:
+                orch_docs["errors"].append("orchestrator_docs_failed")
+
         # --- Incident lifecycle artifacts (always-on incident loop) ---
         incident: dict[str, Any] | None = None
         try:
@@ -383,7 +452,48 @@ class ContextPackCompiler:
         except Exception:
             incident = None
 
+        # --- File hashes (evidence support) ---
+        # Keep this small and deterministic: hash only files we already excerpt/include in the pack.
+        file_hashes: dict[str, str] = {}
+
+        def _sha256_text(txt: str) -> str:
+            return hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()
+
+        try:
+            if worktree is not None:
+                # Snippet source files.
+                for s in snippets:
+                    p = str(s.get("path") or "").strip()
+                    if not p or p in file_hashes:
+                        continue
+                    abs_p = (worktree / p).resolve()
+                    try:
+                        abs_p.relative_to(worktree.resolve())
+                    except Exception:
+                        continue
+                    if abs_p.exists() and abs_p.is_file():
+                        file_hashes[p] = _sha256_text(abs_p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            file_hashes = dict(file_hashes)
+
+        try:
+            # Orchestrator docs excerpts (repo-relative absolute paths).
+            for d in list((orch_docs or {}).get("docs") or []):
+                p = str(d.get("path") or "").strip()
+                if not p or p in file_hashes:
+                    continue
+                abs_p = (self.repo / p).resolve()
+                try:
+                    abs_p.relative_to(self.repo.resolve())
+                except Exception:
+                    continue
+                if abs_p.exists() and abs_p.is_file():
+                    file_hashes[p] = _sha256_text(abs_p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            file_hashes = dict(file_hashes)
+
         pack = {
+            "kind": str(pack_kind),
             "task": task.model_dump(mode="json"),
             "verify_profile": verify_profile,
             "verify_profile_json": profile_json,
@@ -395,15 +505,18 @@ class ContextPackCompiler:
             "chat_history": chat_history or [],
             "failure_log_tails": failure_log_tails,
             "snippets": snippets,
+            "file_hashes": file_hashes,
             "rg_queries": rg_queries,
             "retrieval_snippets": retrieval_snippets,
             "episodic_memory": episodic_memory,
             "index_stats": index_stats,
             "domain_knowledge": dk_artifacts,
+            "orchestrator_docs": orch_docs,
+            "planner_search": planner_search,
             "incident": incident,
         }
 
-        out_path = self.artifacts_dir / task.task_id / "context_pack.json"
+        out_path = self.artifacts_dir / task.task_id / str(out_name)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(redact_json(pack), indent=2), encoding="utf-8")
         return out_path

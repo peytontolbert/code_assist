@@ -50,7 +50,7 @@ class DomainKnowledgeSettings(BaseModel):
     dependency manifests (without requiring network access).
     """
 
-    enabled: bool = False
+    enabled: bool = True
     # Globs are matched against git-tracked relative paths (POSIX).
     include_globs: list[str] = Field(
         default_factory=lambda: [
@@ -72,6 +72,39 @@ class DomainKnowledgeSettings(BaseModel):
     max_file_bytes: int = 120_000
     top_k_snippets: int = 8
     max_excerpt_chars: int = 4000
+
+
+class OrchestratorDocsSettings(BaseModel):
+    """
+    Orchestrator-generated (AI-produced) docs/specs.
+
+    These live under `.code_assist/` (not git-tracked) and are intended to help the orchestrator/agents
+    stay grounded in *self-produced* knowledge without confusing it with repo-authored docs.
+    """
+
+    enabled: bool = True
+    # Relative to repo root; should typically be under `.code_assist/`.
+    root_dir: str = ".code_assist/orchestrator_docs"
+    include_globs: list[str] = Field(default_factory=lambda: ["**/*.md", "**/*.txt", "**/*.json"])
+    max_files: int = 15
+    max_file_bytes: int = 120_000
+    max_excerpt_chars: int = 4000
+
+
+class PlanningSearchSettings(BaseModel):
+    """
+    Optional planning-time search phase.
+
+    Flow (high-level):
+    - Planner proposes a small set of search patterns (read-only intent).
+    - Orchestrator executes bounded, deterministic searches inside the repo.
+    - Results are embedded into the planning context pack before the final plan is proposed.
+    """
+
+    enabled: bool = False
+    max_patterns: int = 8
+    max_hits_per_pattern: int = 50
+    timeout_seconds: int = 8
 
 
 class OracleConfidenceSettings(BaseModel):
@@ -102,6 +135,20 @@ class OracleCoverageBudgetSettings(BaseModel):
     # Optional placeholder for future coverage threshold enforcement (not all repos provide coverage tooling).
     coverage_threshold: float | None = None
     critical_module_globs: list[str] = Field(default_factory=list)
+
+
+class DualControlSettings(BaseModel):
+    """
+    Dual-control approvals for security-sensitive operations.
+
+    When enabled for a task_type, a PASS verdict can be downgraded to WAITING_HUMAN/FAIL
+    unless enough distinct approvals are recorded as ORACLE_APPROVAL events.
+    """
+
+    enabled: bool = False
+    minimum_approvals: int = 2
+    scopes: list[str] = Field(default_factory=lambda: ["promotion"])
+    apply_to_task_types: list[str] = Field(default_factory=lambda: ["deploy", "security"])
 
 
 class LearningValueSchedulerSettings(BaseModel):
@@ -137,6 +184,8 @@ class StucknessGuardrailSettings(BaseModel):
     no_new_evidence_attempts: int = 3
     # N consecutive attempts with flake signals => stuck.
     flake_streak_attempts: int = 3
+    # N consecutive attempts without reducing failing gate count => stuck (monotonic progress guardrail).
+    no_failed_gate_reduction_attempts: int = 3
 
     # --- Enforcements (ladder) ---
     # When stuck, require a regression test or spec patch before applying another "code-only" patch.
@@ -155,8 +204,11 @@ class CodeAssistConfig(BaseModel):
     hf_local: HFLocalSettings = Field(default_factory=HFLocalSettings)
     routing: RoutingSettings = Field(default_factory=RoutingSettings)
     domain_knowledge: DomainKnowledgeSettings = Field(default_factory=DomainKnowledgeSettings)
+    orchestrator_docs: OrchestratorDocsSettings = Field(default_factory=OrchestratorDocsSettings)
+    planning_search: PlanningSearchSettings = Field(default_factory=PlanningSearchSettings)
     oracle_confidence: OracleConfidenceSettings = Field(default_factory=OracleConfidenceSettings)
     oracle_coverage: OracleCoverageBudgetSettings = Field(default_factory=OracleCoverageBudgetSettings)
+    dual_control: DualControlSettings = Field(default_factory=DualControlSettings)
     lvs: LearningValueSchedulerSettings = Field(default_factory=LearningValueSchedulerSettings)
     stuckness: StucknessGuardrailSettings = Field(default_factory=StucknessGuardrailSettings)
 

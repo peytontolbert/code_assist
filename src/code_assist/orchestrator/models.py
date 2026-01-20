@@ -147,12 +147,30 @@ class Verdict(BaseModel):
 class Proposal(BaseModel):
     task_id: str
     summary: str
-    patch_path: str
+    # Legacy format: path to a unified diff relative to the proposal JSON file.
+    patch_path: Optional[str] = None
+    # Typed ops format: small, typed action space that is deterministically translated to a diff.
+    ops: list[dict[str, Any]] = Field(default_factory=list)
+    # Evidence block: proves the agent actually read the code and predicts the current failure accurately.
+    evidence: Optional[dict[str, Any]] = None
     files_changed: list[str] = Field(default_factory=list)
     risk_level: str = "medium"
     how_to_test: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+
+    def has_typed_ops(self) -> bool:
+        return bool(self.ops)
+
+    def has_patch(self) -> bool:
+        return bool(self.patch_path)
+
+    def validate_format(self) -> None:
+        """
+        Best-effort format validation. Orchestrator enforces stricter requirements by config.
+        """
+        if not self.has_patch() and not self.has_typed_ops():
+            raise ValueError("proposal must include either patch_path or ops")
 
 
 #

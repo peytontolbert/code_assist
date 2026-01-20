@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import typer
-from rich import print
+from rich import print as rich_print
 
 from code_assist.agents.registry import AgentRegistry
 from code_assist.agents.planner_registry import PlannerRegistry
@@ -27,6 +27,14 @@ from code_assist.orchestrator.processes import (
 
 app = typer.Typer(add_completion=False, help="code_assist: transactional orchestrator agent")
 
+def _echo_json(obj: object, *, indent: int | None = 2, ensure_ascii: bool = False) -> None:
+    """
+    Emit JSON without terminal wrapping.
+
+    Important: rich's print can wrap long lines, which corrupts JSON output (breaking CLI consumers/tests).
+    """
+    typer.echo(json.dumps(obj, indent=indent, ensure_ascii=ensure_ascii))
+
 
 @app.command()
 def init(
@@ -35,7 +43,7 @@ def init(
     """Initialize .code_assist state inside a repo (db, default profiles, directories)."""
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
-    print(f"[green]Initialized[/green] orchestrator state in {repo}")
+    rich_print(f"[green]Initialized[/green] orchestrator state in {repo}")
 
 
 @app.command("config-show")
@@ -47,7 +55,7 @@ def config_show(
     from code_assist.orchestrator.config import load_config
 
     cfg, path = load_config(repo)
-    print(json.dumps({"path": str(path) if path else None, "config": cfg.model_dump(mode="json")}, indent=2))
+    _echo_json({"path": str(path) if path else None, "config": cfg.model_dump(mode="json")})
 
 
 @app.command("task-create")
@@ -58,7 +66,7 @@ def task_create(
 ) -> None:
     orch = Orchestrator.for_repo(repo)
     task = orch.create_task(objective=objective, task_type=task_type)
-    print(json.dumps(task.model_dump(mode="json"), indent=2))
+    _echo_json(task.model_dump(mode="json"))
 
 
 @app.command("task-list")
@@ -68,7 +76,7 @@ def task_list(
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
     tasks = orch.log.list_tasks()
-    print(json.dumps([t.model_dump(mode="json") for t in tasks], indent=2))
+    _echo_json([t.model_dump(mode="json") for t in tasks])
 
 
 @app.command("task-events")
@@ -83,14 +91,14 @@ def task_events(
     orch.init_repo_state()
     if not follow:
         events = orch.log.list_events(task_id, limit=limit)
-        print(json.dumps([e.model_dump(mode="json") for e in events], indent=2))
+        _echo_json([e.model_dump(mode="json") for e in events])
         return
 
     # Follow mode: print existing events as JSON lines, then stream new ones.
     after_id = 0
     existing = orch.log.list_events_since(task_id, after_id=after_id, limit=limit)
     for eid, e in existing:
-        print(json.dumps({"event_id": eid, **e.model_dump(mode="json")}, ensure_ascii=False))
+        _echo_json({"event_id": eid, **e.model_dump(mode="json")}, indent=None, ensure_ascii=False)
         after_id = max(after_id, eid)
     while True:
         new_events = orch.log.list_events_since(task_id, after_id=after_id)
@@ -98,7 +106,7 @@ def task_events(
             time.sleep(max(0.05, float(poll_seconds)))
             continue
         for eid, e in new_events:
-            print(json.dumps({"event_id": eid, **e.model_dump(mode="json")}, ensure_ascii=False))
+            _echo_json({"event_id": eid, **e.model_dump(mode="json")}, indent=None, ensure_ascii=False)
             after_id = max(after_id, eid)
 
 
@@ -122,7 +130,7 @@ def task_message(
         # (No direct mutation of repo state.)
         Event(task_id=task_id, type="TASK_MESSAGE", payload={"role": role, "content": content})
     )
-    print(json.dumps({"appended": True, "task_id": task_id, "role": role}, indent=2))
+    _echo_json({"appended": True, "task_id": task_id, "role": role})
 
 
 def _safe_artifact_key(s: str) -> str:
@@ -187,7 +195,7 @@ def incident_create(
     orch.log.append(Event(task_id=task.task_id, type="INCIDENT_DETECTED", payload={"artifact_path": artifact_path, **payload}))
     # Also emit a TASK_MESSAGE for deterministic injection into context packs.
     orch.log.append(Event(task_id=task.task_id, type="TASK_MESSAGE", payload={"role": "system", "content": f"[INCIDENT_DETECTED] {summary}", "kind": "incident_detected"}))
-    print(json.dumps({"created": True, "task_id": task.task_id, "artifact_path": artifact_path}, indent=2, ensure_ascii=False))
+    _echo_json({"created": True, "task_id": task.task_id, "artifact_path": artifact_path}, ensure_ascii=False)
 
 
 @app.command("incident-triage")
@@ -201,7 +209,7 @@ def incident_triage(
     artifact_path = _write_incident_artifact(orch=orch, task_id=task_id, kind="triage", obj={"task_id": task_id, "triage": triage})
     orch.log.append(Event(task_id=task_id, type="INCIDENT_TRIAGED", payload={"artifact_path": artifact_path}))
     orch.log.append(Event(task_id=task_id, type="TASK_MESSAGE", payload={"role": "assistant", "content": triage, "kind": "incident_triage"}))
-    print(json.dumps({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, indent=2, ensure_ascii=False))
+    _echo_json({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, ensure_ascii=False)
 
 
 @app.command("incident-mitigate")
@@ -215,7 +223,7 @@ def incident_mitigate(
     artifact_path = _write_incident_artifact(orch=orch, task_id=task_id, kind="mitigate", obj={"task_id": task_id, "mitigation": mitigation})
     orch.log.append(Event(task_id=task_id, type="INCIDENT_MITIGATED", payload={"artifact_path": artifact_path}))
     orch.log.append(Event(task_id=task_id, type="TASK_MESSAGE", payload={"role": "assistant", "content": mitigation, "kind": "incident_mitigation"}))
-    print(json.dumps({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, indent=2, ensure_ascii=False))
+    _echo_json({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, ensure_ascii=False)
 
 
 @app.command("incident-learn")
@@ -229,7 +237,7 @@ def incident_learn(
     artifact_path = _write_incident_artifact(orch=orch, task_id=task_id, kind="learn", obj={"task_id": task_id, "learnings": learnings})
     orch.log.append(Event(task_id=task_id, type="INCIDENT_LEARNED", payload={"artifact_path": artifact_path}))
     orch.log.append(Event(task_id=task_id, type="TASK_MESSAGE", payload={"role": "assistant", "content": learnings, "kind": "incident_learnings"}))
-    print(json.dumps({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, indent=2, ensure_ascii=False))
+    _echo_json({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, ensure_ascii=False)
 
 
 @app.command("incident-regression")
@@ -243,7 +251,7 @@ def incident_regression(
     artifact_path = _write_incident_artifact(orch=orch, task_id=task_id, kind="regression", obj={"task_id": task_id, "regression": regression})
     orch.log.append(Event(task_id=task_id, type="INCIDENT_REGRESSION_ADDED", payload={"artifact_path": artifact_path}))
     orch.log.append(Event(task_id=task_id, type="TASK_MESSAGE", payload={"role": "assistant", "content": regression, "kind": "incident_regression"}))
-    print(json.dumps({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, indent=2, ensure_ascii=False))
+    _echo_json({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, ensure_ascii=False)
 
 @app.command("task-question")
 def task_question(
@@ -270,7 +278,7 @@ def task_question(
             payload={"role": "assistant", "content": question, "kind": "oracle_question", "blocking": bool(blocking), "sla_hours": sla_hours},
         )
     )
-    print(json.dumps({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, indent=2, ensure_ascii=False))
+    _echo_json({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, ensure_ascii=False)
 
 
 @app.command("task-answer")
@@ -297,7 +305,7 @@ def task_answer(
             payload={"role": "user", "content": answer, "kind": "oracle_answer", "question_ref": question_ref},
         )
     )
-    print(json.dumps({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, indent=2, ensure_ascii=False))
+    _echo_json({"recorded": True, "task_id": task_id, "artifact_path": artifact_path}, ensure_ascii=False)
 
 
 @app.command("oracle-trace-record")
@@ -334,7 +342,7 @@ def oracle_trace_record(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    print(json.dumps({"recorded": True, "trace_file": str(out_path), "id": tid}, indent=2, ensure_ascii=False))
+    _echo_json({"recorded": True, "trace_file": str(out_path), "id": tid}, ensure_ascii=False)
 
 
 @app.command("task-messages")
@@ -347,7 +355,7 @@ def task_messages(
     orch.init_repo_state()
     events = orch.log.list_events(task_id, limit=int(limit))
     msgs = [e.model_dump(mode="json") for e in events if e.type == "TASK_MESSAGE"]
-    print(json.dumps(msgs, indent=2, ensure_ascii=False))
+    _echo_json(msgs, ensure_ascii=False)
 
 
 @app.command("task-process-start")
@@ -381,7 +389,7 @@ def task_process_start(
             payload={"name": name, "pid": mp.pid, "pgid": mp.pgid, "cmd": cmd, "cwd": str(wt), "log_path": mp.log_path},
         )
     )
-    print(json.dumps({"started": mp.model_dump()}, indent=2))
+    _echo_json({"started": mp.model_dump()})
 
 
 @app.command("task-process-list")
@@ -392,7 +400,7 @@ def task_process_list(
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
     procs = [p.model_dump() for p in list_managed_processes(repo_state_dir=orch.paths.state_dir, task_id=task_id)]
-    print(json.dumps(procs, indent=2))
+    _echo_json(procs)
 
 
 @app.command("task-process-stop")
@@ -413,7 +421,7 @@ def task_process_stop(
         force=bool(force),
     )
     orch.log.append(Event(task_id=task_id, type="PROCESS_STOPPED", payload={"name": name, **res}))
-    print(json.dumps(res, indent=2))
+    _echo_json(res)
 
 
 @app.command("task-process-logs")
@@ -445,6 +453,11 @@ def task_run(
     verify_profile: str = typer.Option("default", help="Verification profile name"),
     target_branch: str = typer.Option("main", help="Branch to promote into on success"),
     max_repairs: int = typer.Option(5, help="Max repair iterations consuming queued proposals"),
+    legacy_single_step: bool = typer.Option(
+        False,
+        "--legacy-single-step/--no-legacy-single-step",
+        help="Use legacy single-step executor (orch.run_task) instead of DAG executor (orch.run_task_dag).",
+    ),
     agent: Optional[str] = typer.Option(
         None, help="Optional agent to generate proposals when inbox is empty (mock|openai_compat)"
     ),
@@ -467,31 +480,44 @@ def task_run(
             raise typer.BadParameter("agent-param must be key=value")
         k, v = item.split("=", 1)
         params[k] = v
-    result = orch.run_task(
-        task_id=task_id,
-        verify_profile=verify_profile,
-        target_branch=target_branch,
-        max_repairs=max_repairs,
-        agent=agent,
-        agent_params=params or None,
-        act_on_pass=act_on_pass,
-        export_artifacts_dir=export_artifacts_dir,
-        promote_mode=promote_mode,
-    )
-    print(json.dumps(result.model_dump(mode="json"), indent=2))
+    if legacy_single_step:
+        result = orch.run_task(
+            task_id=task_id,
+            verify_profile=verify_profile,
+            target_branch=target_branch,
+            max_repairs=max_repairs,
+            agent=agent,
+            agent_params=params or None,
+            act_on_pass=act_on_pass,
+            export_artifacts_dir=export_artifacts_dir,
+            promote_mode=promote_mode,
+        )
+    else:
+        result = orch.run_task_dag(
+            task_id=task_id,
+            verify_profile=verify_profile,
+            target_branch=target_branch,
+            max_repairs=max_repairs,
+            agent=agent,
+            agent_params=params or None,
+            act_on_pass=act_on_pass,
+            export_artifacts_dir=export_artifacts_dir,
+            promote_mode=promote_mode,
+        )
+    _echo_json(result.model_dump(mode="json"))
     raise typer.Exit(code=0 if result.status == "PASS" else 1)
 
 
 @app.command("agent-list")
 def agent_list() -> None:
     reg = AgentRegistry()
-    print(json.dumps([a.__dict__ for a in reg.list()], indent=2))
+    _echo_json([a.__dict__ for a in reg.list()])
 
 
 @app.command("planner-list")
 def planner_list() -> None:
     reg = PlannerRegistry()
-    print(json.dumps([p.__dict__ for p in reg.list()], indent=2))
+    _echo_json([p.__dict__ for p in reg.list()])
 
 
 @app.command("task-plan")
@@ -503,6 +529,7 @@ def task_plan(
     planner: str = typer.Option("mock_planner", help="Planner agent name (mock_planner|openai_compat_planner)"),
     planner_param: Optional[list[str]] = typer.Option(None, help="Planner param(s) as key=value (repeatable)"),
     plan_path: Optional[Path] = typer.Option(None, exists=True, help="Optional JSON plan file to load instead of calling a planner agent"),
+    lint_plan: bool = typer.Option(True, help="If true, run PlanLint before storing the plan"),
     overwrite: bool = typer.Option(False, help="Overwrite an existing stored plan"),
 ) -> None:
     orch = Orchestrator.for_repo(repo)
@@ -511,8 +538,19 @@ def task_plan(
         raw = json.loads(plan_path.read_text(encoding="utf-8"))
         plan = TaskPlan.model_validate(raw)
         plan.task_id = task_id
+        if lint_plan:
+            from code_assist.orchestrator.plan_lint import lint_plan as _lint_plan
+            from code_assist.orchestrator.models import Task as TaskModel
+
+            t = orch.log.get_task(task_id)
+            task_model = t if t is not None else TaskModel(task_id=task_id, objective="", task_type="bugfix")
+            res = _lint_plan(task=task_model, plan=plan, profiles_dir=orch.paths.profiles_dir)
+            ap = orch._write_artifact_json(task_id=task_id, relpath="plan_lint_import.json", obj=res.model_dump())  # type: ignore[attr-defined]
+            orch.log.append(Event(task_id=task_id, type="PLAN_LINT", payload={"ok": bool(res.ok), "artifact_path": str(ap), "source": "task-plan --plan-path"}))
+            if not res.ok:
+                raise typer.BadParameter("PlanLint failed for imported plan (see artifacts/plan_lint_import.json)")
         orch.set_plan(task_id=task_id, plan=plan)
-        print(json.dumps(plan.model_dump(mode="json"), indent=2))
+        _echo_json(plan.model_dump(mode="json"))
         return
     params: dict[str, str] = {}
     for item in planner_param or []:
@@ -528,7 +566,7 @@ def task_plan(
         max_repairs=max_repairs,
         overwrite=overwrite,
     )
-    print(json.dumps(plan.model_dump(mode="json"), indent=2))
+    _echo_json(plan.model_dump(mode="json"))
 
 
 @app.command("task-run-dag")
@@ -566,7 +604,7 @@ def task_run_dag(
         export_artifacts_dir=export_artifacts_dir,
         promote_mode=promote_mode,
     )
-    print(json.dumps(result.model_dump(mode="json"), indent=2))
+    _echo_json(result.model_dump(mode="json"))
     raise typer.Exit(code=0 if result.status == "PASS" else 1)
 
 @app.command("agent-stats")
@@ -575,7 +613,7 @@ def agent_stats(
 ) -> None:
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
-    print(json.dumps(orch.log.list_agent_stats(), indent=2))
+    _echo_json(orch.log.list_agent_stats())
 
 @app.command("metrics")
 def metrics(
@@ -589,10 +627,10 @@ def metrics(
     orch.init_repo_state()
     if task_id:
         tm = compute_task_metrics(log=orch.log, task_id=task_id)
-        print(json.dumps(tm.model_dump(), indent=2))
+        _echo_json(tm.model_dump())
         return
     rm = compute_repo_metrics(log=orch.log)
-    print(json.dumps(rm, indent=2))
+    _echo_json(rm)
 
 @app.command("budget")
 def budget(
@@ -606,7 +644,7 @@ def budget(
     db_path = orch.paths.db_path
     spent = spent_usd_today(db_path=db_path)
     limit = daily_budget_usd()
-    print(json.dumps({"day_budget_usd": limit, "spent_usd_today": spent, "remaining_usd": max(0.0, limit - spent)}, indent=2))
+    _echo_json({"day_budget_usd": limit, "spent_usd_today": spent, "remaining_usd": max(0.0, limit - spent)})
 
 
 @app.command("ci-matrix")
@@ -630,7 +668,7 @@ def ci_matrix(
             for nd in node:
                 for vp in verify_profile:
                     include.append({"os": str(o), "python": str(py), "node": str(nd), "verify_profile": str(vp)})
-    print(json.dumps({"include": include}, indent=2))
+    _echo_json({"include": include})
 
 
 @app.command("profile-list")
@@ -640,7 +678,7 @@ def profile_list(
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
     profiles = sorted(p.stem for p in orch.paths.profiles_dir.glob("*.json"))
-    print(json.dumps(profiles, indent=2))
+    _echo_json(profiles)
 
 
 @app.command("task-status")
@@ -847,7 +885,7 @@ def task_resume(
         agent=agent,
         agent_params=params or None,
     )
-    print(json.dumps(result.model_dump(mode="json"), indent=2))
+    _echo_json(result.model_dump(mode="json"))
     raise typer.Exit(code=0 if result.status == "PASS" else 1)
 
 
@@ -859,7 +897,7 @@ def task_rollback(
 ) -> None:
     orch = Orchestrator.for_repo(repo)
     merge_commit = orch.rollback_task(task_id=task_id, no_edit=no_edit)
-    print(json.dumps({"rolled_back": merge_commit}, indent=2))
+    _echo_json({"rolled_back": merge_commit})
 
 
 @app.command("task-clean")
@@ -873,7 +911,7 @@ def task_clean(
     orch.workspace.remove_worktree(task_id)
     if delete_branch:
         orch.workspace.delete_task_branch(task_id)
-    print(json.dumps({"cleaned": task_id, "deleted_branch": delete_branch}, indent=2))
+    _echo_json({"cleaned": task_id, "deleted_branch": delete_branch})
 
 @app.command("artifact-prune")
 def artifact_prune(
@@ -890,7 +928,7 @@ def artifact_prune(
         max_age_days=max_age_days,
         compress_logs=compress_logs,
     )
-    print(json.dumps(res.model_dump(), indent=2))
+    _echo_json(res.model_dump())
 
 
 @app.command("worker-enqueue")
@@ -919,7 +957,7 @@ def worker_enqueue(
             act_on_pass=act_on_pass,
         )
     )
-    print(json.dumps({"enqueued": task_id, "queue_path": str(q.path)}, indent=2))
+    _echo_json({"enqueued": task_id, "queue_path": str(q.path)})
 
 
 @app.command("worker-run-next")
@@ -931,7 +969,7 @@ def worker_run_next(
     q = FileWorkerQueue(repo / ".code_assist" / "queue.jsonl")
     item = q.dequeue()
     if item is None:
-        print(json.dumps({"ran": False, "reason": "queue_empty"}, indent=2))
+        _echo_json({"ran": False, "reason": "queue_empty"})
         raise typer.Exit(code=0)
     wrepo = Path(item.repo)
     orch2 = Orchestrator.for_repo(wrepo, agent=item.agent)
@@ -954,7 +992,7 @@ def worker_run_next(
             agent=item.agent,
             act_on_pass=item.act_on_pass,
         )
-    print(json.dumps({"ran": True, "item": item.model_dump(), "verdict": v.model_dump(mode="json")}, indent=2))
+    _echo_json({"ran": True, "item": item.model_dump(), "verdict": v.model_dump(mode="json")})
     raise typer.Exit(code=0 if v.status == "PASS" else 1)
 
 def main() -> None:

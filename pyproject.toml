@@ -21,6 +21,7 @@ dependencies = [
 dev = [
   "pytest>=8.0",
   "hypothesis>=6.0",
+  "pytest-cov>=5.0",
 ]
 hf = [
   "transformers>=4.41",
@@ -36,8 +37,15 @@ ui = [
 code-assist = "code_assist.cli:app"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/unit", "tests/integration", "tests/e2e"]
 addopts = "-q"
+markers = [
+  "unit: fast, hermetic unit tests",
+  "contract: contract tests for public surfaces and internal APIs",
+  "integration: multi-component tests (filesystem/git/sqlite, etc.)",
+  "e2e: end-to-end workflow tests (slowest)",
+  "slow: tests that may be slower or environment-dependent",
+]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -46,6 +54,10 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-code_assist = ["resources/*.yml", "resources/regulatory_templates/*.json"]
+code_assist = [
+  "resources/*.yml",
+  "resources/regulatory_templates/*.json",
+  "ui/dashboard_assets/*",
+]
 
 

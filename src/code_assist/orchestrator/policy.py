@@ -79,7 +79,8 @@ class PolicyConfig(BaseModel):
     # Semantic lint checks (best-effort heuristics).
     prod_prefixes: list[str] = Field(default_factory=lambda: ["src/", "app/", "lib/"])
     test_prefixes: list[str] = Field(default_factory=lambda: ["tests/", "test/"])
-    spec_prefixes: list[str] = Field(default_factory=lambda: ["docs/spec/", "spec/"])
+    # Spec locations used by guardrails (updated to match current docs layout).
+    spec_prefixes: list[str] = Field(default_factory=lambda: ["docs/architecture/spec/", "docs/spec/", "spec/"])
     require_tests_for_prod_changes: bool = True
     require_spec_for_public_api_changes: bool = True
     require_tests_for_error_handling_changes: bool = True
@@ -109,6 +110,33 @@ class PolicyConfig(BaseModel):
         ]
     )
 
+    # Hard safety denylist: malware-like / credential theft / stealth / persistence capabilities.
+    # This is intentionally policy-level (not model-level) and should be conservative by default.
+    deny_malicious_added_line_regexes: list[str] = Field(
+        default_factory=lambda: [
+            # Reverse shells / raw TCP exfil primitives.
+            r"(?i)\b/dev/tcp/\d{1,3}(\.\d{1,3}){3}/\d+\b",
+            r"(?i)\bnc\s+-e\b",
+            r"(?i)\bncat\s+--exec\b",
+            r"(?i)\bsocat\s+.*exec\b",
+            r"(?i)\bpython\b.*\bsocket\.socket\(",
+            r"(?i)\bimport\s+socket\b.*\bconnect\(",
+            # Persistence / stealth (common Linux/macOS/Windows patterns).
+            r"(?i)\bcrontab\b",
+            r"(?i)\b/etc/cron\.(d|daily|hourly|weekly|monthly)\b",
+            r"(?i)\bsystemctl\s+enable\b",
+            r"(?i)\blaunchctl\b",
+            r"(?i)\bschtasks\b",
+            r"(?i)\breg\s+add\b.*\\Run\b",
+            # Privilege escalation primitives.
+            r"(?i)\bchmod\s+\+s\b",
+            r"(?i)\bsetuid\b",
+            # Credential theft primitives / keylogging (best-effort).
+            r"(?i)\bkeylog(ger)?\b",
+            r"(?i)\bcredential\s+dump\b",
+        ]
+    )
+
     # Supply-chain safety: forbid "shell-y" gate commands by default.
     deny_shell_commands: bool = True
     deny_command_executables: list[str] = Field(
@@ -121,6 +149,11 @@ class PolicyConfig(BaseModel):
             "powershell",
             "curl",
             "wget",
+            # Common exfil / reverse-shell helpers.
+            "nc",
+            "ncat",
+            "netcat",
+            "socat",
         ]
     )
     deny_command_arg_regexes: list[str] = Field(
@@ -128,6 +161,18 @@ class PolicyConfig(BaseModel):
             r"[;&|]{1,2}",  # command chaining / pipes in args (often a sign of shell indirection)
             r"(?i)\bcurl\b.*\|",
             r"(?i)\bwget\b.*\|",
+        ]
+    )
+
+    deny_malicious_command_regexes: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)\b/dev/tcp/\d{1,3}(\.\d{1,3}){3}/\d+\b",
+            r"(?i)\bnc\s+-e\b",
+            r"(?i)\bncat\s+--exec\b",
+            r"(?i)\bsocat\b.*\bexec\b",
+            r"(?i)\bchmod\s+\+s\b",
+            r"(?i)\bsystemctl\s+enable\b",
+            r"(?i)\bcrontab\b",
         ]
     )
 
@@ -336,15 +381,18 @@ class PolicyEngine:
     def _whitespace_only_files(self, patch_text: str, *, min_loc: int) -> list[str]:
         """
         Detect files whose changes are likely whitespace-only:
-        compare multisets of stripped added/deleted lines (approximation).
+        compare multisets of whitespace-normalized added/deleted lines (approximation).
         """
         out: list[str] = []
+        def _norm(s: str) -> str:
+            # Treat inner whitespace changes as formatting-only (best-effort).
+            return re.sub(r"\s+", "", (s or ""))
         for ch in self._iter_file_changes(patch_text):
             a = str(ch.get("a_path") or "")
             b = str(ch.get("b_path") or "")
             path = b or a
-            adds = [str(x).strip() for x in (ch.get("added_lines") or [])]
-            dels = [str(x).strip() for x in (ch.get("deleted_lines") or [])]
+            adds = [_norm(str(x)) for x in (ch.get("added_lines") or [])]
+            dels = [_norm(str(x)) for x in (ch.get("deleted_lines") or [])]
             if len(adds) + len(dels) < int(min_loc):
                 continue
             if Counter(adds) == Counter(dels) and (adds or dels):
@@ -389,6 +437,12 @@ class PolicyEngine:
             for rx in arg_rx:
                 if rx.search(a):
                     raise PolicyError(f"Disallowed {kind} argument {a!r} (matches {rx.pattern!r})")
+        # Scan full command string for malicious capability patterns.
+        full = " ".join([str(x) for x in cmd])
+        mal_rx = [re.compile(x) for x in self.config.deny_malicious_command_regexes]
+        for rx in mal_rx:
+            if rx.search(full):
+                raise PolicyError(f"Disallowed {kind} command (matches {rx.pattern!r})")
 
     def validate_patch_text(self, patch_text: str, *, task_type: Optional[str] = None) -> None:
         eff = self.effective_policy(task_type)
@@ -408,6 +462,7 @@ class PolicyEngine:
 
         deny = [re.compile(x) for x in self.config.deny_path_regexes]
         deny_added = [re.compile(x) for x in self.config.deny_added_line_regexes]
+        deny_mal_added = [re.compile(x) for x in self.config.deny_malicious_added_line_regexes]
         for raw in self._extract_paths(patch_text):
             # Normalize path without allowing traversal.
             p = PurePosixPath(raw)
@@ -446,6 +501,9 @@ class PolicyEngine:
             for rx in deny_added:
                 if rx.search(line):
                     raise PolicyError(f"Patch appears to add a secret/token (matches {rx.pattern!r})")
+            for rx in deny_mal_added:
+                if rx.search(line):
+                    raise PolicyError(f"Patch appears to add a malware-like capability (matches {rx.pattern!r})")
 
         # --- Patch sanity checks (cheap model-drift/nonsense filters) ---
         deleted = self._deleted_paths(patch_text)

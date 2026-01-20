@@ -1,6 +1,6 @@
 # Invariant library (template pack)
 
-This is a **template pack** for writing `INVARIANT:` blocks in `docs/spec/*.md` that can be compiled by the `properties` gate into executable tests.
+This is a **template pack** for writing `INVARIANT:` blocks in `docs/architecture/spec/*.md` that can be compiled by the `properties` gate into executable tests.
 
 ## Common invariants (examples)
 

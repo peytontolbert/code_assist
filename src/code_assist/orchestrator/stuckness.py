@@ -73,6 +73,7 @@ class AttemptSignals:
     evidence_count: int | None
     flakey_gates: int | None
     patch_touched_paths: list[str]
+    failed_gates_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,7 @@ class StucknessGovernor:
         eps = float(self.settings.get("confidence_epsilon", 0.01) or 0.01)
         no_ev_n = int(self.settings.get("no_new_evidence_attempts", 3) or 3)
         flake_n = int(self.settings.get("flake_streak_attempts", 3) or 3)
+        no_fail_reduce_n = int(self.settings.get("no_failed_gate_reduction_attempts", 3) or 3)
 
         stuck_events_human = int(self.settings.get("ask_human_after_stuck_events", 2) or 2)
         stuck_events_escalate = int(self.settings.get("escalate_model_after_stuck_events", 1) or 1)
@@ -139,6 +141,16 @@ class StucknessGovernor:
             recent = fl_vals[-flake_n:]
             if all(int(v) > 0 for v in recent):
                 reasons.append(f"flake_streak>={flake_n}")
+
+        # 5) Monotonic progress guardrail: failing gate count should decrease across attempts.
+        fg_vals = [x.failed_gates_count for x in tail if x.failed_gates_count is not None]
+        if no_fail_reduce_n > 1 and len(fg_vals) >= no_fail_reduce_n:
+            recent_counts = [int(x.failed_gates_count) for x in tail[-no_fail_reduce_n:] if x.failed_gates_count is not None]  # type: ignore[arg-type]
+            if len(recent_counts) >= no_fail_reduce_n:
+                non_decreasing = all(recent_counts[i] >= recent_counts[i - 1] for i in range(1, len(recent_counts)))
+                recent_attempts = tail[-no_fail_reduce_n:]
+                if non_decreasing and all(not is_evidence_patch(a.patch_touched_paths) for a in recent_attempts):
+                    reasons.append(f"no_failed_gate_reduction_streak>={no_fail_reduce_n}")
 
         stuck = len(reasons) > 0
         if not stuck:

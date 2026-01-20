@@ -1503,6 +1503,13 @@ class VerificationRunner:
                 oracle_dir = (self.artifacts_dir / task_id / "oracle" / "security" / "red_team_swarm" / name).resolve()
                 oracle_dir.mkdir(parents=True, exist_ok=True)
                 try:
+                    def _clip(s: str | None, n: int = 20_000) -> str:
+                        if not s:
+                            return ""
+                        if len(s) <= n:
+                            return s
+                        return s[:n] + f"\n... TRUNCATED ({len(s)} chars total) ..."
+
                     cfg = getattr(step, "red_team_swarm", None)
                     suites = list(getattr(cfg, "suites", []) or ["api_fuzz", "auth_bypass", "injection", "dependency_confusion"])
                     max_per_suite = max(0, int(getattr(cfg, "max_attempts_per_suite", 50) if cfg is not None else 50))
@@ -1575,6 +1582,10 @@ class VerificationRunner:
                             suite_summaries.append({"suite": s, "kind": "cmd", "skipped": True, "reason": "cmd_missing"})
                             continue
 
+                        # Validate the target command once per suite (and reuse for minimization).
+                        if self.policy is not None:
+                            self.policy.validate_command(list(cmd), kind="gate")
+
                         runnable_suites += 1
                         attempts = generate_payloads(s, limit=max_per_suite)
                         suite_attempts = 0
@@ -1586,9 +1597,6 @@ class VerificationRunner:
                             it_env[payload_env_var] = str(a.payload)
                             it_env[suite_env_var] = str(a.suite)
                             it_env[attempt_id_env_var] = str(a.attempt_id)
-
-                            if self.policy is not None:
-                                self.policy.validate_command(list(cmd), kind="gate")
 
                             proc = self._run_cmd(
                                 cmd=list(cmd),
@@ -1617,8 +1625,8 @@ class VerificationRunner:
                                             "payload": a.payload,
                                             "cmd": list(cmd),
                                             "return_code": int(proc.returncode),
-                                            "stdout": proc.stdout,
-                                            "stderr": proc.stderr,
+                                            "stdout": _clip(proc.stdout),
+                                            "stderr": _clip(proc.stderr),
                                             "interesting": bool(interesting),
                                             "interesting_reason": reason,
                                         }
@@ -1632,6 +1640,8 @@ class VerificationRunner:
                                     e2[payload_env_var] = str(p)
                                     e2[suite_env_var] = str(a.suite)
                                     e2[attempt_id_env_var] = "minimize"
+                                    if self.policy is not None:
+                                        self.policy.validate_command(list(cmd), kind="gate")
                                     pr = self._run_cmd(
                                         cmd=list(cmd),
                                         cwd=cwd,
@@ -2796,6 +2806,26 @@ class VerificationRunner:
 
             start = time.time()
             try:
+                # Production ergonomics: many repos rely on importing local packages/modules without
+                # an editable install. In hardened environments (e.g. PYTHONSAFEPATH), the repo
+                # root may not be on sys.path. Make pytest runs behave like "run from repo root"
+                # by ensuring PYTHONPATH includes the cwd (without overriding explicit user env).
+                #
+                # Only apply to pytest invocations; other commands shouldn't be affected.
+                if cmd and cmd[0] in {"pytest", "python"} and ("pytest" in cmd):
+                    try:
+                        cwd_s = str(cwd)
+                        cur = str(step_env.get("PYTHONPATH") or "")
+                        if not cur:
+                            step_env = dict(step_env)
+                            step_env["PYTHONPATH"] = cwd_s
+                        else:
+                            parts = [p for p in cur.split(os.pathsep) if p]
+                            if cwd_s not in parts:
+                                step_env = dict(step_env)
+                                step_env["PYTHONPATH"] = cwd_s + os.pathsep + cur
+                    except Exception:
+                        pass
                 proc = self._run_cmd(cmd=cmd, cwd=cwd, env=step_env, timeout_seconds=timeout_seconds, sandbox=sandbox)
             except FileNotFoundError as e:
                 if sandbox is not None and sandbox.skip_if_missing:

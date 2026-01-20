@@ -22,6 +22,12 @@ Optionally seed an initial repo at startup:
 python -m code_assist.ui.fastapi_dashboard --repo /path/to/git/repo --host 127.0.0.1 --port 8787
 ```
 
+### Folder picker root
+
+The “Browse” folder picker is rooted at `/data` by default. You can override this:
+
+- Set `CODE_ASSIST_DASHBOARD_FS_ROOT` (server-side env var), e.g. `CODE_ASSIST_DASHBOARD_FS_ROOT=/srv`.
+
 ### Task execution model
 
 - Creating a task in the dashboard **auto-starts the orchestrator run** (background job) by default.

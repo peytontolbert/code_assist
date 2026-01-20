@@ -4,7 +4,8 @@ import json
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from importlib import resources as importlib_resources
 from pathlib import Path
 from typing import Any
 
@@ -17,428 +18,21 @@ from code_assist.orchestrator.git_ops import git as _git
 from code_assist.orchestrator.retention import compress_task_logs
 
 
-INDEX_HTML = """<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>code-assist</title>
-    <style>
-      body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial; margin: 0; background: #0b1020; color: #e7e9ee; }
-      header { padding: 14px 18px; background: #0f1733; border-bottom: 1px solid #1c2a55; display: flex; gap: 16px; align-items: center; }
-      header .muted { color: #aab4d6; font-size: 12px; }
-      main { display: grid; grid-template-columns: 360px 1fr; height: calc(100vh - 54px); }
-      #left { border-right: 1px solid #1c2a55; overflow: auto; }
-      #right { overflow: auto; }
-      .section { padding: 14px 14px 6px; border-bottom: 1px solid #1c2a55; }
-      .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-      .btn { background: #2b61ff; border: 0; color: white; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-weight: 600; }
-      .btn.secondary { background: #2a3152; color: #e7e9ee; border: 1px solid #39436a; }
-      .btn.danger { background: #c73a4a; }
-      input, select { background: #0f1733; border: 1px solid #39436a; color: #e7e9ee; border-radius: 8px; padding: 8px 10px; }
-      #tasks { padding: 10px 10px 18px; }
-      .task { padding: 10px 12px; border: 1px solid #1c2a55; border-radius: 10px; margin: 8px 0; cursor: pointer; background: #0f1733; }
-      .task:hover { border-color: #2b61ff; }
-      .task .id { font-weight: 800; }
-      .task .meta { color: #aab4d6; font-size: 12px; margin-top: 6px; }
-      #detail { padding: 16px; }
-      pre { background: #0f1733; border: 1px solid #1c2a55; padding: 12px; border-radius: 10px; overflow: auto; }
-      .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #2a3152; border: 1px solid #39436a; color: #cfd6f5; font-size: 12px; }
+def _read_dashboard_asset(name: str) -> bytes:
+    """
+    Load dashboard static assets as package data.
 
-      /* folder picker modal */
-      .modalOverlay { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72); display: none; align-items: center; justify-content: center; z-index: 9999; }
-      .modal { width: min(860px, 92vw); height: min(560px, 80vh); background: #0f1733; border: 1px solid #39436a; border-radius: 14px; box-shadow: 0 10px 50px rgba(0,0,0,0.6); display: flex; flex-direction: column; overflow: hidden; }
-      .modalHeader { padding: 12px 14px; border-bottom: 1px solid #1c2a55; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-      .modalTitle { font-weight: 900; }
-      .modalBody { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
-      .crumbs { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-      .crumb { color: #cfd6f5; cursor: pointer; border: 1px solid #39436a; background: #0b1020; padding: 4px 8px; border-radius: 999px; font-size: 12px; }
-      .crumb:hover { border-color: #2b61ff; }
-      .fsList { border: 1px solid #1c2a55; border-radius: 12px; overflow: auto; background: #0b1020; padding: 6px; flex: 1; min-height: 0; }
-      .fsItem { padding: 10px 10px; border-radius: 10px; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; border: 1px solid transparent; }
-      .fsItem:hover { border-color: #2b61ff; background: rgba(43, 97, 255, 0.10); }
-      .fsItem .name { font-weight: 700; }
-      .fsItem .hint { color: #aab4d6; font-size: 12px; }
-      .fsFooter { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
-    </style>
-  </head>
-  <body>
-    <header>
-      <div style="font-weight: 900;">code-assist</div>
-      <div class="muted">dashboard (optional)</div>
-      <div class="muted" id="status"></div>
-    </header>
-    <main>
-      <div id="left">
-        <div class="section">
-          <div class="row" style="justify-content: space-between;">
-            <div style="font-weight: 800;">Projects</div>
-            <button class="btn secondary" onclick="refreshProjects()">Refresh</button>
-          </div>
-          <div class="row" style="margin-top: 10px;">
-            <input id="project_path" placeholder="e.g. /data/my-repo" style="flex: 1; min-width: 220px;" />
-            <button class="btn secondary" onclick="openFolderPicker()">Browse</button>
-            <button class="btn secondary" onclick="addProject()">Add</button>
-          </div>
-          <div class="row" style="margin-top: 10px;">
-            <select id="project_select" style="flex: 1; min-width: 220px;" onchange="onProjectChanged()"></select>
-          </div>
-        </div>
-        <div class="section">
-          <div class="row" style="justify-content: space-between;">
-            <div style="font-weight: 800;">Tasks</div>
-            <button class="btn secondary" onclick="refreshAll()">Refresh</button>
-          </div>
-          <div class="row" style="margin-top: 10px;">
-            <input id="objective" placeholder="Objective (e.g. Fix failing tests)" style="flex: 1; min-width: 220px;" />
-            <select id="task_type">
-              <option value="bugfix">bugfix</option>
-              <option value="refactor">refactor</option>
-              <option value="migration">migration</option>
-              <option value="chore">chore</option>
-            </select>
-            <button class="btn" onclick="createTask()">Create</button>
-          </div>
-        </div>
-        <div id="tasks"></div>
-      </div>
-      <div id="right">
-        <div id="detail">
-          <div class="row" style="justify-content: space-between;">
-            <div>
-              <div style="font-size: 18px; font-weight: 900;" id="task_title">Select a task</div>
-              <div class="muted" id="task_meta"></div>
-            </div>
-            <div class="row">
-              <button class="btn" onclick="runNow()">Run now</button>
-              <button class="btn danger" onclick="stopNow()">Stop</button>
-              <button class="btn secondary" onclick="clearTask()">Clear</button>
-              <button class="btn secondary" onclick="enqueueRun('task-run')">Enqueue Run</button>
-              <button class="btn secondary" onclick="enqueueRun('task-run-dag')">Enqueue DAG</button>
-              <button class="btn danger" onclick="workerRunNext()">Worker Run Next</button>
-            </div>
-          </div>
-          <div class="section" style="margin-top: 14px; border-radius: 10px;">
-            <div class="row" style="justify-content: space-between;">
-              <div style="font-weight: 800;">Events</div>
-              <div class="row">
-                <span class="pill" id="event_cursor">after_id=0</span>
-                <button class="btn secondary" onclick="resetEvents()">Reset</button>
-              </div>
-            </div>
-            <pre id="events" style="height: 62vh; margin-top: 10px;"></pre>
-          </div>
-        </div>
-      </div>
-    </main>
-    <script>
-      let selectedTaskId = null;
-      let afterId = 0;
-      let pollTimer = null;
-      let selectedProjectId = null;
-      let fsCurrentPath = '/data';
-
-      function el(id) { return document.getElementById(id); }
-      function fmt(o) { return JSON.stringify(o, null, 2); }
-
-      async function api(path, opts) {
-        const res = await fetch(path, opts || {});
-        const txt = await res.text();
-        let obj = null;
-        try { obj = JSON.parse(txt); } catch(e) { obj = { raw: txt }; }
-        if (!res.ok) throw new Error((obj && obj.detail) ? obj.detail : ('HTTP ' + res.status));
-        return obj;
-      }
-
-      async function refreshStatus() {
-        const s = await api('/api/status');
-        if (!selectedProjectId) {
-          el('status').textContent = `projects=${(s.projects || []).length} | select a project`;
-          return;
-        }
-        const ps = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/status`);
-        el('status').textContent = `repo=${ps.repo} | openai=${ps.openai_enabled} | budget=$${ps.budget.day_budget_usd.toFixed(2)} spent=$${ps.budget.spent_usd_today.toFixed(2)}`;
-      }
-
-      function renderTasks(tasks) {
-        const root = el('tasks');
-        root.innerHTML = '';
-        for (const t of tasks) {
-          const d = document.createElement('div');
-          d.className = 'task';
-          d.onclick = () => selectTask(t.task_id);
-          d.innerHTML = `<div class="id">${t.task_id}</div>
-                         <div>${(t.objective || '').slice(0, 140)}</div>
-                         <div class="meta">${t.task_type} • ${t.status}</div>`;
-          root.appendChild(d);
-        }
-      }
-
-      async function refreshTasks() {
-        if (!selectedProjectId) {
-          renderTasks([]);
-          return;
-        }
-        const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/tasks`);
-        renderTasks(out.tasks || []);
-      }
-
-      function setProjects(projects) {
-        const sel = el('project_select');
-        sel.innerHTML = '';
-        for (const p of projects) {
-          const opt = document.createElement('option');
-          opt.value = p.project_id;
-          opt.textContent = p.path;
-          sel.appendChild(opt);
-        }
-        if (!selectedProjectId && projects.length > 0) {
-          selectedProjectId = projects[0].project_id;
-          sel.value = selectedProjectId;
-        }
-        if (selectedProjectId) sel.value = selectedProjectId;
-      }
-
-      async function refreshProjects() {
-        const out = await api('/api/projects');
-        const projects = out.projects || [];
-        setProjects(projects);
-      }
-
-      async function addProject() {
-        const path = el('project_path').value.trim();
-        if (!path) return;
-        try {
-          const out = await api('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
-          el('project_path').value = '';
-          await refreshProjects();
-          if (out && out.project_id) {
-            selectedProjectId = out.project_id;
-            el('project_select').value = selectedProjectId;
-            await onProjectChanged();
-          }
-        } catch (e) {
-          alert('Add project failed: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-
-      function showModal() {
-        el('fs_modal').style.display = 'flex';
-      }
-
-      function hideModal() {
-        el('fs_modal').style.display = 'none';
-      }
-
-      function splitCrumbs(root, path) {
-        // root + path are absolute paths; render clickable crumbs down from root.
-        const out = [];
-        if (!root || !path) return out;
-        if (!path.startsWith(root)) return [{ label: path, path: path }];
-        out.push({ label: root, path: root });
-        const rest = path.slice(root.length);
-        const parts = rest.split('/').filter(Boolean);
-        let cur = root;
-        for (const p of parts) {
-          cur = (cur.endsWith('/') ? cur : (cur + '/')) + p;
-          out.push({ label: p, path: cur });
-        }
-        return out;
-      }
-
-      function renderCrumbs(root, path) {
-        const holder = el('fs_crumbs');
-        holder.innerHTML = '';
-        for (const c of splitCrumbs(root, path)) {
-          const b = document.createElement('span');
-          b.className = 'crumb mono';
-          b.textContent = c.label;
-          b.onclick = () => fsRefresh(c.path);
-          holder.appendChild(b);
-        }
-      }
-
-      function renderFsList(entries) {
-        const root = el('fs_list');
-        root.innerHTML = '';
-        for (const it of entries) {
-          const d = document.createElement('div');
-          d.className = 'fsItem';
-          d.innerHTML = `<div class="name mono">${it.name}</div><div class="hint">open</div>`;
-          d.onclick = () => fsRefresh(it.path);
-          root.appendChild(d);
-        }
-      }
-
-      async function fsRefresh(path) {
-        const out = await api(`/api/fs/list?path=${encodeURIComponent(path || '')}`);
-        fsCurrentPath = out.path;
-        el('fs_selected').textContent = out.path;
-        renderCrumbs(out.root, out.path);
-        renderFsList(out.entries || []);
-        // enable/disable "Up" based on API parent
-        el('fs_up').disabled = !out.parent;
-        el('fs_up').onclick = () => { if (out.parent) fsRefresh(out.parent); };
-      }
-
-      async function openFolderPicker() {
-        const cur = (el('project_path').value || '').trim();
-        showModal();
-        try {
-          await fsRefresh(cur || '/data');
-        } catch (e) {
-          // fall back to /data if current is invalid
-          try { await fsRefresh('/data'); } catch (e2) {}
-        }
-      }
-
-      function chooseFolder() {
-        el('project_path').value = fsCurrentPath;
-        hideModal();
-      }
-
-      async function onProjectChanged() {
-        selectedProjectId = el('project_select').value || null;
-        selectedTaskId = null;
-        resetEvents();
-        el('task_title').textContent = 'Select a task';
-        el('task_meta').textContent = '';
-        await refreshAll();
-      }
-
-      async function refreshAll() {
-        await Promise.all([refreshProjects(), refreshStatus(), refreshTasks()]);
-      }
-
-      async function createTask() {
-        if (!selectedProjectId) return;
-        const objective = el('objective').value.trim();
-        const task_type = el('task_type').value;
-        if (!objective) return;
-        try {
-          const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/tasks`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ objective, task_type, auto_run: true }) });
-          el('objective').value = '';
-          await refreshTasks();
-          if (out && out.task && out.task.task_id) selectTask(out.task.task_id);
-        } catch (e) {
-          alert('Create task failed: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-
-      function resetEvents() {
-        afterId = 0;
-        el('event_cursor').textContent = 'after_id=0';
-        el('events').textContent = '';
-      }
-
-      async function selectTask(taskId) {
-        if (!selectedProjectId) return;
-        selectedTaskId = taskId;
-        resetEvents();
-        el('task_title').textContent = taskId;
-        const info = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(taskId)}/info`);
-        el('task_meta').textContent = `${info.task.task_type} • ${info.task.status} • worktree=${info.worktree_path}`;
-        if (pollTimer) clearInterval(pollTimer);
-        pollTimer = setInterval(pollEvents, 750);
-        await pollEvents();
-      }
-
-      async function pollEvents() {
-        if (!selectedProjectId || !selectedTaskId) return;
-        const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(selectedTaskId)}/events?after_id=${afterId}&limit=200`);
-        const items = out.events || [];
-        if (items.length === 0) return;
-        for (const ev of items) {
-          afterId = Math.max(afterId, ev.event_id);
-          el('events').textContent += `[${ev.event_id}] ${ev.ts} ${ev.type}\\n${fmt(ev.payload)}\\n\\n`;
-        }
-        el('event_cursor').textContent = 'after_id=' + afterId;
-        el('events').scrollTop = el('events').scrollHeight;
-      }
-
-      async function enqueueRun(kind) {
-        if (!selectedProjectId || !selectedTaskId) return;
-        try {
-          await api(`/api/project/${encodeURIComponent(selectedProjectId)}/queue`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task_id: selectedTaskId, type: kind }) });
-          alert('Enqueued ' + kind + ' for ' + selectedTaskId);
-        } catch (e) {
-          alert('Enqueue failed: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-
-      async function workerRunNext() {
-        if (!selectedProjectId) return;
-        try {
-          const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/worker/run-next`, { method: 'POST' });
-          alert('Started worker job ' + out.job_id + ' (runs on server)');
-        } catch (e) {
-          alert('Worker run failed: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-
-      async function runNow() {
-        if (!selectedProjectId || !selectedTaskId) return;
-        try {
-          const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(selectedTaskId)}/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
-          alert('Started run job ' + out.job_id);
-        } catch (e) {
-          alert('Run failed: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-
-      async function stopNow() {
-        if (!selectedProjectId || !selectedTaskId) return;
-        try {
-          await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(selectedTaskId)}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
-          alert('Cancel requested for ' + selectedTaskId + ' (best-effort)');
-        } catch (e) {
-          alert('Cancel failed: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-
-      async function clearTask() {
-        if (!selectedProjectId || !selectedTaskId) return;
-        if (!confirm('Clear task worktree/logs for ' + selectedTaskId + '? History will be preserved.')) return;
-        try {
-          const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(selectedTaskId)}/clear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ delete_branch: false, compress_logs: true }) });
-          alert('Cleared: ' + JSON.stringify(out, null, 2));
-        } catch (e) {
-          alert('Clear failed: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-
-      refreshAll();
-      setInterval(refreshStatus, 2000);
-    </script>
-
-    <div id="fs_modal" class="modalOverlay" onclick="if (event.target === this) hideModal()">
-      <div class="modal" role="dialog" aria-modal="true">
-        <div class="modalHeader">
-          <div>
-            <div class="modalTitle">Select a folder (rooted at /data)</div>
-            <div class="muted mono" id="fs_selected">/data</div>
-          </div>
-          <div class="row">
-            <button class="btn secondary" id="fs_up">Up</button>
-            <button class="btn secondary" onclick="hideModal()">Close</button>
-          </div>
-        </div>
-        <div class="modalBody">
-          <div class="crumbs" id="fs_crumbs"></div>
-          <div class="fsList" id="fs_list"></div>
-          <div class="fsFooter">
-            <div class="muted">Pick the repo folder (must be a git repo/worktree).</div>
-            <div class="row">
-              <button class="btn secondary" onclick="chooseFolder()">Use this folder</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </body>
-</html>
-"""
+    This supports both editable/source checkouts and installed distributions.
+    """
+    safe = str(name or "").strip().lstrip("/").replace("\\", "/")
+    if safe != name or "/" in safe or safe in {"", ".", ".."}:
+        raise FileNotFoundError("invalid_asset_name")
+    try:
+        return importlib_resources.files("code_assist.ui").joinpath("dashboard_assets", safe).read_bytes()
+    except Exception:
+        # Best-effort fallback for environments where package-data isn't present.
+        p = Path(__file__).resolve().parent / "dashboard_assets" / safe
+        return p.read_bytes()
 
 
 @dataclass
@@ -464,6 +58,7 @@ class ProjectState:
     repo: Path
     orch: Orchestrator
     queue: FileWorkerQueue
+    settings: dict[str, Any] = field(default_factory=dict)
 
 
 class DashboardState:
@@ -487,7 +82,22 @@ class DashboardState:
         orch = Orchestrator.for_repo(repo)
         orch.init_repo_state()
         pid = uuid.uuid4().hex[:10]
-        ps = ProjectState(project_id=pid, repo=repo, orch=orch, queue=FileWorkerQueue(repo / ".code_assist" / "queue.jsonl"))
+        ps = ProjectState(
+            project_id=pid,
+            repo=repo,
+            orch=orch,
+            queue=FileWorkerQueue(repo / ".code_assist" / "queue.jsonl"),
+            settings={
+                # UI-only toggles (persisted in memory per dashboard instance).
+                "auto_accept": False,
+                "voice_mode": False,
+                # Orchestrator governance toggles (applied by setting env vars around runs).
+                "enable_risk_bundles": False,
+                "require_typed_ops": False,
+                "require_evidence_block": False,
+                "enforce_capability_tokens": False,
+            },
+        )
         with self._lock:
             self.projects[pid] = ps
         return pid
@@ -526,12 +136,17 @@ class DashboardState:
         return job_id
 
 
-def create_app(*, repo: Path | None = None):
+def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
     try:
         from fastapi import FastAPI, HTTPException
-        from fastapi.responses import HTMLResponse
+        from fastapi.responses import HTMLResponse, Response
     except Exception as e:  # pragma: no cover
         raise RuntimeError("FastAPI dashboard requires: pip install 'code-assist[ui]'") from e
+
+    # FastAPI/Pydantic may resolve annotations using module globals; ensure these names exist.
+    # (With `from __future__ import annotations`, return types become forward refs like "Response".)
+    globals()["Response"] = Response
+    globals()["HTMLResponse"] = HTMLResponse
 
     state = DashboardState()
     if repo is not None:
@@ -541,11 +156,40 @@ def create_app(*, repo: Path | None = None):
             # Best-effort seed; UI can add projects later.
             pass
     app = FastAPI(title="code-assist dashboard", version="0.1")
-    fs_root = Path("/data").resolve()
+    # Folder picker root:
+    # - default: /data (fits this environment)
+    # - override: fs_root argument or CODE_ASSIST_DASHBOARD_FS_ROOT env var
+    import os
+
+    if fs_root is None:
+        env_root = str(os.environ.get("CODE_ASSIST_DASHBOARD_FS_ROOT") or "").strip()
+        fs_root = Path(env_root) if env_root else Path("/data")
+    fs_root = fs_root.resolve(strict=False)
 
     @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
-        return INDEX_HTML
+    def index() -> Response:
+        # Avoid sticky browser caching during active development.
+        return Response(
+            content=_read_dashboard_asset("index.html"),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    @app.get("/assets/dashboard.css")
+    def dashboard_css() -> Response:
+        return Response(
+            content=_read_dashboard_asset("dashboard.css"),
+            media_type="text/css; charset=utf-8",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    @app.get("/assets/dashboard.js")
+    def dashboard_js() -> Response:
+        return Response(
+            content=_read_dashboard_asset("dashboard.js"),
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
 
     @app.get("/api/status")
     def status() -> dict[str, Any]:
@@ -568,6 +212,230 @@ def create_app(*, repo: Path | None = None):
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
+    @app.get("/api/project/{project_id}/settings")
+    def get_settings(project_id: str) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        return {"settings": dict(ps.settings or {})}
+
+    @app.post("/api/project/{project_id}/settings")
+    def set_settings(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        s = payload.get("settings")
+        if not isinstance(s, dict):
+            raise HTTPException(status_code=400, detail="settings_required")
+        # Only allow known keys.
+        allow = {
+            "auto_accept",
+            "voice_mode",
+            "enable_risk_bundles",
+            "require_typed_ops",
+            "require_evidence_block",
+            "enforce_capability_tokens",
+        }
+        merged = dict(ps.settings or {})
+        for k, v in s.items():
+            if k not in allow:
+                continue
+            merged[k] = bool(v)
+        ps.settings = merged
+        return {"settings": dict(ps.settings or {})}
+
+    def _with_project_env(ps: ProjectState, fn):
+        """
+        Best-effort: apply per-project UI settings by temporarily setting env vars for the duration
+        of a task-run job. Thread-safe enough for a single-user dashboard; avoid using in multi-tenant deployments.
+        """
+        import os
+
+        mapping = {
+            "enable_risk_bundles": ("CODE_ASSIST_ENABLE_RISK_BUNDLES", "1"),
+            "require_typed_ops": ("CODE_ASSIST_REQUIRE_TYPED_OPS", "1"),
+            "require_evidence_block": ("CODE_ASSIST_REQUIRE_EVIDENCE_BLOCK", "1"),
+            "enforce_capability_tokens": ("CODE_ASSIST_ENFORCE_CAPABILITY_TOKENS", "1"),
+        }
+        prev: dict[str, str | None] = {}
+        try:
+            for key, (envk, onval) in mapping.items():
+                prev[envk] = os.environ.get(envk)
+                if bool((ps.settings or {}).get(key, False)):
+                    os.environ[envk] = onval
+                else:
+                    if envk in os.environ:
+                        os.environ.pop(envk, None)
+            return fn()
+        finally:
+            for envk, val in prev.items():
+                if val is None:
+                    os.environ.pop(envk, None)
+                else:
+                    os.environ[envk] = val
+
+    def _workspace_root(ps: ProjectState, *, task_id: str | None) -> Path:
+        # Prefer the task worktree when it exists; fall back to repo root.
+        if task_id:
+            try:
+                wt = ps.orch.workspace.worktree_path(task_id).resolve(strict=False)
+                if wt.exists() and wt.is_dir():
+                    return wt
+            except Exception:
+                pass
+        return ps.repo.resolve(strict=False)
+
+    def _safe_workspace_path(ps: ProjectState, *, task_id: str | None, relpath: str) -> Path:
+        base = _workspace_root(ps, task_id=task_id)
+        raw = str(relpath or "").strip()
+        if raw.startswith("/") or raw.startswith("\\") or ".." in raw.split("/"):
+            raise HTTPException(status_code=400, detail="invalid_path")
+        p = (base / raw).resolve(strict=False)
+        if not p.is_relative_to(base):
+            raise HTTPException(status_code=400, detail="path_outside_workspace")
+        # Hide orchestrator internals + git metadata
+        try:
+            rp = str(p.relative_to(base))
+        except Exception:
+            rp = raw
+        if rp.startswith(".git") or rp.startswith(".code_assist"):
+            raise HTTPException(status_code=403, detail="forbidden_path")
+        return p
+
+    @app.get("/api/project/{project_id}/workspace/root")
+    def workspace_root(project_id: str, task_id: str | None = None) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        root = _workspace_root(ps, task_id=task_id)
+        return {"root": str(root)}
+
+    @app.get("/api/project/{project_id}/workspace/list")
+    def workspace_list(project_id: str, task_id: str | None = None, path: str | None = None) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        base = _workspace_root(ps, task_id=task_id)
+        rel = str(path or "").strip()
+        if rel == "":
+            p = base
+        else:
+            p = _safe_workspace_path(ps, task_id=task_id, relpath=rel)
+        if not p.exists() or not p.is_dir():
+            raise HTTPException(status_code=404, detail="not_a_directory")
+        entries: list[dict[str, Any]] = []
+        try:
+            kids = list(p.iterdir())
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail="permission_denied") from e
+        for k in sorted(kids, key=lambda x: x.name.casefold()):
+            try:
+                if k.name.startswith("."):
+                    continue
+                if k.name in {"__pycache__", "node_modules"}:
+                    continue
+                kp = k.resolve(strict=False)
+                if not kp.is_relative_to(base):
+                    continue
+                relp = str(kp.relative_to(base))
+                if relp.startswith(".git") or relp.startswith(".code_assist"):
+                    continue
+                kind = "dir" if kp.is_dir() else "file"
+                entries.append({"name": k.name, "path": relp, "kind": kind})
+            except Exception:
+                continue
+        return {"root": str(base), "path": str(p.relative_to(base)) if p != base else "", "entries": entries}
+
+    @app.get("/api/project/{project_id}/workspace/read")
+    def workspace_read(project_id: str, task_id: str | None = None, path: str | None = None) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        if not path:
+            raise HTTPException(status_code=400, detail="path_required")
+        p = _safe_workspace_path(ps, task_id=task_id, relpath=str(path))
+        if not p.exists() or not p.is_file():
+            raise HTTPException(status_code=404, detail="file_not_found")
+        # Limit size; refuse obvious binary.
+        max_bytes = 350_000
+        b = p.read_bytes()
+        if b"\x00" in b[:2048]:
+            raise HTTPException(status_code=415, detail="binary_file")
+        truncated = False
+        if len(b) > max_bytes:
+            b = b[:max_bytes]
+            truncated = True
+        txt = b.decode("utf-8", errors="replace")
+        # Return path relative to workspace root for stable tab IDs.
+        base = _workspace_root(ps, task_id=task_id)
+        relp = str(p.resolve(strict=False).relative_to(base))
+        return {"path": relp, "content": txt, "truncated": truncated, "bytes": int(len(b))}
+
+    @app.get("/api/project/{project_id}/task/{task_id}/diff")
+    def task_diff(project_id: str, task_id: str, target_branch: str = "main") -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        wt = _workspace_root(ps, task_id=task_id)
+        # If worktree doesn't exist, return empty.
+        if wt == ps.repo:
+            return {"diff": ""}
+        try:
+            diff = _git(wt, ["diff", f"{target_branch}..HEAD"], cwd=wt)
+        except Exception:
+            diff = ""
+        return {"diff": diff}
+
+    @app.get("/api/project/{project_id}/task/{task_id}/messages")
+    def get_messages(project_id: str, task_id: str, limit: int = 200) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        if ps.orch.log.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="unknown_task")
+        evs = ps.orch.log.list_events(task_id, limit=max(1, min(2000, int(limit))))
+        msgs: list[dict[str, Any]] = []
+        for e in evs:
+            if e.type != "TASK_MESSAGE":
+                continue
+            p = e.payload if isinstance(e.payload, dict) else {}
+            msgs.append(
+                {
+                    "ts": e.ts.isoformat(),
+                    "role": p.get("role"),
+                    "content": p.get("content"),
+                    "meta": {k: v for k, v in p.items() if k not in {"role", "content"}},
+                }
+            )
+        return {"messages": msgs}
+
+    @app.post("/api/project/{project_id}/task/{task_id}/messages")
+    def post_message(project_id: str, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        if ps.orch.log.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="unknown_task")
+        role = str(payload.get("role") or "user").strip()
+        content = str(payload.get("content") or "").rstrip()
+        if not content:
+            raise HTTPException(status_code=400, detail="content_required")
+        # Preserve structured metadata for context packs (e.g. oracle_question kinds, context_files).
+        meta_raw = {k: v for k, v in (payload or {}).items() if k not in {"role", "content"}}
+
+        # Minimal allowlist + sanitization to avoid huge/unbounded payloads.
+        meta: dict[str, Any] = {}
+        if isinstance(meta_raw.get("kind"), str):
+            meta["kind"] = str(meta_raw["kind"])[:80]
+        if meta_raw.get("blocking") is not None:
+            meta["blocking"] = bool(meta_raw.get("blocking"))
+        if meta_raw.get("sla_hours") is not None:
+            try:
+                meta["sla_hours"] = float(meta_raw.get("sla_hours"))
+            except Exception:
+                pass
+        if isinstance(meta_raw.get("context_files"), list):
+            cfs: list[str] = []
+            for x in meta_raw.get("context_files") or []:
+                if not isinstance(x, str):
+                    continue
+                s = x.strip()
+                if not s:
+                    continue
+                # Keep paths reasonably sized; these are usually workspace-relative.
+                cfs.append(s[:400])
+                if len(cfs) >= 25:
+                    break
+            if cfs:
+                meta["context_files"] = cfs
+
+        ps.orch.log.append(Event(task_id=task_id, type="TASK_MESSAGE", payload={"role": role, "content": content, **meta}))
+        return {"ok": True}
+
     def _safe_fs_dir(path: str | None) -> Path:
         raw = str(path or "").strip()
         if not raw:
@@ -578,7 +446,7 @@ def create_app(*, repo: Path | None = None):
                 req = fs_root / req
             p = req.resolve(strict=False)
         if not p.is_relative_to(fs_root):
-            raise HTTPException(status_code=400, detail="path_outside_root (/data)")
+            raise HTTPException(status_code=400, detail=f"path_outside_root ({fs_root})")
         if not p.exists():
             raise HTTPException(status_code=404, detail="path_not_found")
         if not p.is_dir():
@@ -588,7 +456,7 @@ def create_app(*, repo: Path | None = None):
     @app.get("/api/fs/list")
     def fs_list(path: str | None = None) -> dict[str, Any]:
         """
-        List directories under /data (folder picker).
+        List directories under the configured root (folder picker).
         Security: rejects traversal and symlink escapes via resolve()+is_relative_to().
         """
         p = _safe_fs_dir(path)
@@ -659,15 +527,19 @@ def create_app(*, repo: Path | None = None):
             ps.orch.clear_cancel(task_id=task.task_id)
 
             def do_work() -> dict[str, Any]:
-                v = ps.orch.run_task(
-                    task_id=task.task_id,
-                    verify_profile="default",
-                    target_branch="main",
-                    max_repairs=5,
-                    agent=None,
-                    agent_params=None,
-                )
-                return {"task_id": task.task_id, "verdict": v.model_dump(mode="json")}
+                def _inner() -> dict[str, Any]:
+                    v = ps.orch.run_task(
+                        task_id=task.task_id,
+                        verify_profile="default",
+                        target_branch="main",
+                        max_repairs=5,
+                        agent=None,
+                        agent_params=None,
+                        act_on_pass=bool((ps.settings or {}).get("auto_accept", False)),
+                    )
+                    return {"task_id": task.task_id, "verdict": v.model_dump(mode="json")}
+
+                return _with_project_env(ps, _inner)
 
             job_id = state.start_job(do_work)
             with state._lock:
@@ -687,15 +559,72 @@ def create_app(*, repo: Path | None = None):
         p = payload or {}
 
         def do_work() -> dict[str, Any]:
-            v = ps.orch.run_task(
-                task_id=task_id,
-                verify_profile=str(p.get("verify_profile") or "default"),
-                target_branch=str(p.get("target_branch") or "main"),
-                max_repairs=int(p.get("max_repairs") or 5),
-                agent=(str(p.get("agent")) if p.get("agent") else None),
-                agent_params=None,
-            )
-            return {"task_id": task_id, "verdict": v.model_dump(mode="json")}
+            def _inner() -> dict[str, Any]:
+                v = ps.orch.run_task(
+                    task_id=task_id,
+                    verify_profile=str(p.get("verify_profile") or "default"),
+                    target_branch=str(p.get("target_branch") or "main"),
+                    max_repairs=int(p.get("max_repairs") or 5),
+                    agent=(str(p.get("agent")) if p.get("agent") else None),
+                    agent_params=None,
+                    act_on_pass=bool(p.get("act_on_pass")) if p.get("act_on_pass") is not None else bool((ps.settings or {}).get("auto_accept", False)),
+                )
+                return {"task_id": task_id, "verdict": v.model_dump(mode="json")}
+
+            return _with_project_env(ps, _inner)
+
+        job_id = state.start_job(do_work)
+        with state._lock:
+            j = state.jobs.get(job_id)
+            if j is not None:
+                j.project_id = project_id
+        return {"job_id": job_id}
+
+    @app.post("/api/project/{project_id}/task/{task_id}/interrupt")
+    def interrupt_task(project_id: str, task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """
+        Human-in-loop helper: request cancellation of a currently running task, wait for it to stop,
+        then restart the run so newly posted TASK_MESSAGE events are incorporated.
+        """
+        ps = state.get_project(project_id)
+        if ps.orch.log.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="unknown_task")
+
+        p = payload or {}
+        wait_seconds = float(p.get("wait_seconds") or 60.0)
+        wait_seconds = float(max(1.0, min(600.0, wait_seconds)))
+
+        def do_work() -> dict[str, Any]:
+            # Best-effort cancel signal for the currently running task.
+            ps.orch.request_cancel(task_id=task_id)
+
+            # Wait for the task to stop (or become human-blocked) before restarting; otherwise clearing
+            # the cancel request could let the existing run continue.
+            deadline = time.time() + wait_seconds
+            while time.time() < deadline:
+                t = ps.orch.log.get_task(task_id)
+                if t is None:
+                    raise RuntimeError("unknown_task")
+                if t.status in {"DONE", "FAILED", "CANCELLED", "WAITING_HUMAN"}:
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError("interrupt_timeout")
+
+            def _inner() -> dict[str, Any]:
+                ps.orch.clear_cancel(task_id=task_id)
+                v = ps.orch.run_task(
+                    task_id=task_id,
+                    verify_profile=str(p.get("verify_profile") or "default"),
+                    target_branch=str(p.get("target_branch") or "main"),
+                    max_repairs=int(p.get("max_repairs") or 5),
+                    agent=(str(p.get("agent")) if p.get("agent") else None),
+                    agent_params=None,
+                    act_on_pass=bool(p.get("act_on_pass")) if p.get("act_on_pass") is not None else bool((ps.settings or {}).get("auto_accept", False)),
+                )
+                return {"task_id": task_id, "verdict": v.model_dump(mode="json")}
+
+            return _with_project_env(ps, _inner)
 
         job_id = state.start_job(do_work)
         with state._lock:

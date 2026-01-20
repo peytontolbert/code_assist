@@ -30,7 +30,7 @@ def _init_repo_with_docs(repo: Path) -> None:
     # Minimal python package + test so default pytest gate passes quickly.
     _write(repo / "demo" / "__init__.py", "")
     _write(repo / "demo" / "math.py", "def add(a: int, b: int) -> int:\n    return a + b\n")
-    _write(repo / "tests" / "test_math.py", "from demo.math import add\n\ndef test_add():\n    assert add(2, 3) == 5\n")
+    _write(repo / "tests" / "test_math.py", "from demo.math import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n")
 
     _run(["git", "add", "-A"], repo)
     _run(["git", "commit", "-m", "init"], repo)

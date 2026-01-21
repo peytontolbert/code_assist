@@ -39,6 +39,8 @@ def test_envcapsule_written_for_every_verify_run(tmp_path: Path) -> None:
     )
     v = runner.run(task_id="T-0001", profile=profile, cwd=repo, run_key="baseline")
     assert v.status == "PASS"
+    assert v.envcapsule_path is not None
+    assert v.replay_path is not None
 
     envcapsule = artifacts / "T-0001" / "envcapsules" / "baseline.json"
     assert envcapsule.exists()
@@ -46,6 +48,12 @@ def test_envcapsule_written_for_every_verify_run(tmp_path: Path) -> None:
     assert obj["run_key"] == "baseline"
     assert obj["git"]["is_git_repo"] is True
     assert "tool_versions" in obj
+
+    replay = artifacts / "T-0001" / "replay" / "baseline.json"
+    assert replay.exists()
+    r = json.loads(replay.read_text(encoding="utf-8"))
+    assert r["task_id"] == "T-0001"
+    assert r["run_key"] == "baseline"
 
 
 def test_flake_control_reruns_and_persists_oracle_run(tmp_path: Path) -> None:

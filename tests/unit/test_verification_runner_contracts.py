@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from code_assist.orchestrator.models import GateSpec, SandboxSpec, SetupSpec, VerifyProfile
+from code_assist.orchestrator.models import GateSpec, SandboxSpec, SetupSpec, SpecLintGateSpec, VerifyProfile
 from code_assist.orchestrator.verification import VerificationRunner
 
 
@@ -53,6 +53,105 @@ def test_verification_setup_steps_run_before_gates(tmp_path: Path) -> None:
     verdict = runner.run(task_id="T-0001", profile=profile, cwd=repo)
     assert verdict.status == "PASS"
     assert verdict.setup_results and verdict.setup_results[0].status == "PASS"
+
+
+def test_spec_lint_runs_before_setup_and_can_short_circuit(tmp_path: Path) -> None:
+    """
+    SpecLint is a setup-free gate; verification should not run expensive setup if SpecLint fails hard.
+    """
+    artifacts = tmp_path / "artifacts"
+    runner = VerificationRunner(artifacts)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "docs" / "spec").mkdir(parents=True, exist_ok=True)
+    # Has an INVARIANT block, but intentionally no markdown table => MISSING_EDGE_CASE_TABLE.
+    (repo / "docs" / "spec" / "x.md").write_text(
+        "\n".join(
+            [
+                "# demo spec",
+                "",
+                "INVARIANT: inv_demo",
+                "",
+                "```python",
+                "def test_inv_demo():",
+                "    assert True",
+                "```",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    profile = VerifyProfile(
+        name="speclint_preflight",
+        sandbox=SandboxSpec(type="local"),
+        setup=[
+            # If this runs, it would create a file we can detect.
+            SetupSpec(name="mk_setup_marker", cmd=["python", "-c", "open('setup_ran','w').write('1')"]),
+        ],
+        gates=[
+            GateSpec(
+                name="spec_lint",
+                type="spec_lint",
+                spec_lint=SpecLintGateSpec(spec_dirs=["docs/spec"], auto_questions=False, blocking_questions=False),
+                hard=True,
+            )
+        ],
+    )
+    verdict = runner.run(task_id="T-0001", profile=profile, cwd=repo, run_key="baseline")
+    assert verdict.status == "FAIL"
+    assert "spec_lint" in (verdict.failed_gates or [])
+    # The key assertion: setup did not run.
+    assert verdict.setup_results == []
+    assert not (repo / "setup_ran").exists()
+
+
+def test_preflight_soft_failure_does_not_skip_setup(tmp_path: Path) -> None:
+    """
+    Regression test: preflight should only short-circuit the suite when the preflight gate is hard.
+    """
+    artifacts = tmp_path / "artifacts"
+    runner = VerificationRunner(artifacts)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "docs" / "spec").mkdir(parents=True, exist_ok=True)
+    # Intentionally fails MISSING_EDGE_CASE_TABLE.
+    (repo / "docs" / "spec" / "x.md").write_text(
+        "\n".join(
+            [
+                "# demo spec",
+                "",
+                "INVARIANT: inv_demo",
+                "",
+                "```python",
+                "def test_inv_demo():",
+                "    assert True",
+                "```",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    profile = VerifyProfile(
+        name="soft_preflight",
+        sandbox=SandboxSpec(type="local"),
+        setup=[
+            SetupSpec(name="mk_setup_marker", cmd=["python", "-c", "open('setup_ran','w').write('1')"]),
+        ],
+        gates=[
+            # Soft spec_lint failure should not skip setup.
+            GateSpec(
+                name="spec_lint",
+                type="spec_lint",
+                spec_lint=SpecLintGateSpec(spec_dirs=["docs/spec"], auto_questions=False, blocking_questions=False),
+                hard=False,
+            )
+        ],
+    )
+    verdict = runner.run(task_id="T-0001", profile=profile, cwd=repo, run_key="baseline")
+    assert verdict.status == "FAIL"
+    assert (repo / "setup_ran").exists()
 
 
 def test_docker_cmd_includes_cache_network_and_limits(tmp_path: Path) -> None:

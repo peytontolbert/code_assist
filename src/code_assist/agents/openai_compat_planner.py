@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import urllib.request
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from code_assist.agents.plan_base import GeneratedPlan, GeneratedPlanningSearch, PlanAgent
+from code_assist.agents.openai_compat_common import extract_chat_completions_content, extract_first_json_object
 from code_assist.orchestrator.models import TaskPlan
 from code_assist.orchestrator.budget import (
     assert_within_daily_budget,
@@ -128,13 +129,8 @@ class OpenAICompatPlannerAgent(PlanAgent):
         )
 
     def _extract_json(self, s: str) -> dict[str, Any]:
-        s = s.strip()
-        if s.startswith("{") and s.endswith("}"):
-            return json.loads(s)
-        m = re.search(r"\{[\s\S]*\}", s)
-        if not m:
-            raise ValueError("Model response did not contain a JSON object")
-        return json.loads(m.group(0))
+        # Kept for backward compatibility; delegate to shared robust extractor.
+        return extract_first_json_object(s)
 
     def _post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
@@ -147,8 +143,18 @@ class OpenAICompatPlannerAgent(PlanAgent):
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
+            raise RuntimeError(f"OpenAI-compatible request failed: HTTP {e.code} {e.reason}. Body: {body[:1000]}") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"OpenAI-compatible request failed: {e}") from e
 
     def propose_plan(
         self,
@@ -239,7 +245,7 @@ class OpenAICompatPlannerAgent(PlanAgent):
                 record_spend(db_path=db_path, provider="openai_compat", model=self.config.model, input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost)
         except Exception:
             pass
-        content = resp["choices"][0]["message"]["content"]
+        content = extract_chat_completions_content(resp)
         obj = self._extract_json(content)
         plan = TaskPlan.model_validate(obj)
         # Ensure the planner didn't mismatch task_id.
@@ -316,7 +322,7 @@ class OpenAICompatPlannerAgent(PlanAgent):
         except Exception:
             pass
 
-        content = resp["choices"][0]["message"]["content"]
+        content = extract_chat_completions_content(resp)
         obj = self._extract_json(content)
         pats = obj.get("patterns")
         if not isinstance(pats, list):

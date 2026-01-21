@@ -284,7 +284,9 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
     def _safe_workspace_path(ps: ProjectState, *, task_id: str | None, relpath: str) -> Path:
         base = _workspace_root(ps, task_id=task_id)
         raw = str(relpath or "").strip()
-        if raw.startswith("/") or raw.startswith("\\") or ".." in raw.split("/"):
+        # Treat both '/' and '\\' as separators to prevent traversal across platforms.
+        norm = raw.replace("\\", "/")
+        if raw.startswith("/") or raw.startswith("\\") or ".." in norm.split("/"):
             raise HTTPException(status_code=400, detail="invalid_path")
         p = (base / raw).resolve(strict=False)
         if not p.is_relative_to(base):
@@ -305,7 +307,9 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
         return {"root": str(root)}
 
     @app.get("/api/project/{project_id}/workspace/list")
-    def workspace_list(project_id: str, task_id: str | None = None, path: str | None = None) -> dict[str, Any]:
+    def workspace_list(
+        project_id: str, task_id: str | None = None, path: str | None = None, show_hidden: bool = False
+    ) -> dict[str, Any]:
         ps = state.get_project(project_id)
         base = _workspace_root(ps, task_id=task_id)
         rel = str(path or "").strip()
@@ -322,7 +326,11 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
             raise HTTPException(status_code=403, detail="permission_denied") from e
         for k in sorted(kids, key=lambda x: x.name.casefold()):
             try:
-                if k.name.startswith("."):
+                # Hide dotfiles by default; many repos want them visible sometimes (e.g. .env, .python-version).
+                # Always hide orchestrator/git internals regardless.
+                if k.name in {".git", ".code_assist"}:
+                    continue
+                if k.name.startswith(".") and not bool(show_hidden):
                     continue
                 if k.name in {"__pycache__", "node_modules"}:
                     continue
@@ -441,6 +449,10 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
         if not raw:
             p = fs_root
         else:
+            # Treat both '/' and '\\' as separators so traversal attempts are rejected consistently
+            # across platforms and clients.
+            if ".." in raw.replace("\\", "/").split("/"):
+                raise HTTPException(status_code=400, detail="invalid_path")
             req = Path(raw)
             if not req.is_absolute():
                 req = fs_root / req
@@ -640,6 +652,46 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
             raise HTTPException(status_code=404, detail="unknown_task")
         p = ps.orch.request_cancel(task_id=task_id)
         return {"cancel_requested": True, "path": str(p)}
+
+    @app.post("/api/project/{project_id}/task/{task_id}/force-stop")
+    def force_stop_task(project_id: str, task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """
+        Emergency/manual override: mark a task as terminal (FAILED/CANCELLED/DONE) so it no longer shows as "running".
+
+        Note: this does NOT terminate an already-running Python process. Use /cancel for best-effort cancellation first.
+        """
+        ps = state.get_project(project_id)
+        task = ps.orch.log.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="unknown_task")
+
+        p = payload or {}
+        desired = str(p.get("status") or "FAILED").strip().upper()
+        if desired not in {"FAILED", "CANCELLED", "DONE"}:
+            raise HTTPException(status_code=400, detail="invalid_status (use FAILED|CANCELLED|DONE)")
+        reason = p.get("reason")
+
+        # Best-effort: set cancel flag so any in-flight run can observe it.
+        try:
+            ps.orch.request_cancel(task_id=task_id)
+        except Exception:
+            pass
+
+        prev = str(task.status)
+        task.status = desired  # type: ignore[assignment]
+        ps.orch.log.upsert_task(task)
+        try:
+            ps.orch.log.append(
+                Event(
+                    task_id=task_id,
+                    type="TASK_FORCE_STOPPED",
+                    payload={"from": prev, "to": desired, "reason": (str(reason) if reason is not None else None)},
+                )
+            )
+        except Exception:
+            pass
+
+        return {"task_id": task_id, "from": prev, "to": desired, "ok": True}
 
     @app.post("/api/project/{project_id}/task/{task_id}/clear")
     def clear_task(project_id: str, task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

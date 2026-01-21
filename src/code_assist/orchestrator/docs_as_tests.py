@@ -248,7 +248,7 @@ def _generate_state_machine_test(*, block_id: str, spec_text: str) -> str:
 
     # Invariants
     for idx, expr in enumerate(invs):
-        lines.append(f"    @invariant()\n")
+        lines.append("    @invariant()\n")
         lines.append(f"    def invariant_{idx}(self):\n")
         lines.append(f"        assert {expr}\n")
         lines.append("\n")

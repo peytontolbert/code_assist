@@ -142,6 +142,11 @@ class Verdict(BaseModel):
     gate_results: list[GateResult] = Field(default_factory=list)
     primary_error: Optional[str] = None
     log_refs: list[str] = Field(default_factory=list)
+    # --- Replayability / provenance (optional; best-effort) ---
+    # Path to the envcapsule artifact written for this verification run.
+    envcapsule_path: Optional[str] = None
+    # Path to the replay metadata artifact written for this verification run.
+    replay_path: Optional[str] = None
 
 
 class Proposal(BaseModel):

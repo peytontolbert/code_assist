@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 import importlib.resources as ilr
@@ -89,6 +88,24 @@ class OrchestratorDocsSettings(BaseModel):
     max_files: int = 15
     max_file_bytes: int = 120_000
     max_excerpt_chars: int = 4000
+
+
+class WorldModelSettings(BaseModel):
+    """
+    Persistent, structured repo state summary ("world model").
+
+    Stored in SQLite and injected into context packs to make agent behavior more grounded and
+    less dependent on re-deriving repo structure every attempt.
+    """
+
+    enabled: bool = True
+    # Bounds to keep this deterministic/cheap.
+    max_python_files: int = 500
+    max_file_bytes: int = 200_000
+    max_import_edges: int = 5_000
+    max_test_files: int = 500
+    max_spec_files: int = 200
+    max_spec_blocks: int = 500
 
 
 class PlanningSearchSettings(BaseModel):
@@ -205,6 +222,7 @@ class CodeAssistConfig(BaseModel):
     routing: RoutingSettings = Field(default_factory=RoutingSettings)
     domain_knowledge: DomainKnowledgeSettings = Field(default_factory=DomainKnowledgeSettings)
     orchestrator_docs: OrchestratorDocsSettings = Field(default_factory=OrchestratorDocsSettings)
+    world_model: WorldModelSettings = Field(default_factory=WorldModelSettings)
     planning_search: PlanningSearchSettings = Field(default_factory=PlanningSearchSettings)
     oracle_confidence: OracleConfidenceSettings = Field(default_factory=OracleConfidenceSettings)
     oracle_coverage: OracleCoverageBudgetSettings = Field(default_factory=OracleCoverageBudgetSettings)

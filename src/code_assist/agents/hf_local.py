@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from code_assist.agents.base import GeneratedProposal, WorkAgent
+from code_assist.agents.openai_compat_common import extract_first_json_object
 from code_assist.orchestrator.models import Proposal
 from code_assist.orchestrator.patch_utils import normalize_patch_text
 
@@ -78,15 +78,8 @@ class HFLocalAgent(WorkAgent):
         )
 
     def _extract_json(self, s: str) -> dict[str, Any]:
-        s = s.strip()
-        if s.startswith("{") and s.endswith("}"):
-            return json.loads(s)
-        # salvage first JSON object
-        start = s.find("{")
-        end = s.rfind("}")
-        if start >= 0 and end > start:
-            return json.loads(s[start : end + 1])
-        raise ValueError("Model response did not contain a JSON object")
+        # Kept for backward compatibility; delegate to shared robust extractor.
+        return extract_first_json_object(s)
 
     def propose_fix(
         self,

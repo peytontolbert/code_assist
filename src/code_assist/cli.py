@@ -15,6 +15,7 @@ from code_assist.orchestrator.orchestrator import Orchestrator
 from code_assist.orchestrator.models import Event, TaskPlan
 from code_assist.orchestrator.metrics import compute_repo_metrics, compute_task_metrics
 from code_assist.orchestrator.retention import prune_artifacts
+from code_assist.orchestrator.venv_retention import prune_venvs
 from code_assist.orchestrator.worker_queue import FileWorkerQueue, WorkItem
 from code_assist.orchestrator.budget import spent_usd_today, daily_budget_usd
 from code_assist.orchestrator.processes import (
@@ -131,6 +132,59 @@ def task_message(
         Event(task_id=task_id, type="TASK_MESSAGE", payload={"role": role, "content": content})
     )
     _echo_json({"appended": True, "task_id": task_id, "role": role})
+
+
+@app.command("skill-transfer")
+def skill_transfer(
+    repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
+    skill_id: str = typer.Option(..., help="Skill artifact id (e.g. S-xxxx)"),
+    target_branch: str = typer.Option("main", help="Base branch to replay skill on (clean worktree)"),
+    verify_profile: Optional[str] = typer.Option(None, help="Verify profile name (defaults to skill's verifier_profile or general_strict)"),
+    matrix_profile: list[str] = typer.Option(
+        [],
+        "--matrix-profile",
+        help="Repeat to run a transfer matrix across verify profiles: --matrix-profile general_strict --matrix-profile python_strict",
+    ),
+    force: bool = typer.Option(False, "--force", help="Run even if stored preconditions mismatch"),
+) -> None:
+    """
+    Replay a promoted skill artifact on a clean worktree and record a transfer verification run.
+    """
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+    if matrix_profile:
+        res = orch.run_skill_transfer_matrix(skill_id=skill_id, target_branch=target_branch, verify_profiles=matrix_profile, force=force)
+    else:
+        res = orch.run_skill_transfer(skill_id=skill_id, target_branch=target_branch, verify_profile=verify_profile, force=force)
+    _echo_json(res, ensure_ascii=False)
+
+
+@app.command("skill-transfer-list")
+def skill_transfer_list(
+    repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
+    skill_id: str = typer.Option(...),
+    limit: int = typer.Option(25, help="Max transfer runs to return"),
+) -> None:
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+    if orch.knowledge is None:
+        raise typer.Exit(code=2)
+    runs = orch.knowledge.list_skill_transfer_runs(skill_id=skill_id, limit=limit)
+    _echo_json(runs, ensure_ascii=False)
+
+
+@app.command("skill-transfer-groups")
+def skill_transfer_groups(
+    repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
+    skill_id: str = typer.Option(...),
+    limit: int = typer.Option(25, help="Max transfer groups to return"),
+) -> None:
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+    if orch.knowledge is None:
+        raise typer.Exit(code=2)
+    groups = orch.knowledge.list_skill_transfer_groups(skill_id=skill_id, limit=limit)
+    _echo_json(groups, ensure_ascii=False)
 
 
 def _safe_artifact_key(s: str) -> str:
@@ -325,6 +379,11 @@ def oracle_trace_record(
         raise typer.BadParameter("cmd is empty")
     repo = repo.resolve()
     run_cwd = (repo / cwd).resolve() if cwd else repo
+    # Security: cwd must remain within the repo root.
+    try:
+        run_cwd.relative_to(repo)
+    except Exception:
+        raise typer.BadParameter("cwd must be within repo")
     if not run_cwd.exists() or not run_cwd.is_dir():
         raise typer.BadParameter("cwd does not exist")
 
@@ -506,6 +565,42 @@ def task_run(
         )
     _echo_json(result.model_dump(mode="json"))
     raise typer.Exit(code=0 if result.status == "PASS" else 1)
+
+
+@app.command("task-verify")
+def task_verify(
+    repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
+    task_id: str = typer.Option(...),
+    verify_profile: str = typer.Option("default", help="Verification profile name"),
+    run_key: str = typer.Option("verify", help="Run key for artifact partitioning (verdicts/envcapsules/replay)"),
+    target_branch: str = typer.Option("main", help="Base branch used to create the task worktree if missing"),
+) -> None:
+    """
+    Run verification only (no agent, no patch apply).
+
+    This is the recommended replay mechanism for task artifacts because it exercises the full
+    VerificationRunner stack including special gate types.
+    """
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+    task = orch.log.get_task(task_id)
+    if task is None:
+        raise typer.BadParameter("unknown task_id")
+    # Match orchestrator default selection behavior.
+    resolved_verify_profile = orch._resolve_verify_profile(verify_profile=verify_profile, objective=task.objective)  # type: ignore[attr-defined]
+    profile = orch._load_profile(resolved_verify_profile)  # type: ignore[attr-defined]
+    worktree = orch.workspace.ensure_worktree(task_id, base_branch=target_branch)
+    profile, extra_env = orch._prepare_profile_for_worktree(profile=profile, worktree=worktree)  # type: ignore[attr-defined]
+    v = orch.verify.run(
+        task_id=task_id,
+        profile=profile,
+        cwd=worktree,
+        extra_env=extra_env,
+        run_key=run_key,
+        lvs=orch._lvs_context(task_id=task_id),  # type: ignore[attr-defined]
+    )
+    _echo_json(v.model_dump(mode="json"))
+    raise typer.Exit(code=0 if v.status == "PASS" else 1)
 
 
 @app.command("agent-list")
@@ -704,6 +799,70 @@ def task_status(
             indent=2,
         )
     )
+
+
+@app.command("task-force-stop")
+def task_force_stop(
+    repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
+    task_id: list[str] = typer.Option(
+        ...,
+        "--task-id",
+        help="Task id to force-stop (repeatable: --task-id A --task-id B)",
+    ),
+    status: str = typer.Option(
+        "FAILED",
+        help="Terminal status to set (FAILED|CANCELLED|DONE). This is a manual override for stuck tasks.",
+    ),
+    reason: Optional[str] = typer.Option(None, help="Optional reason to record in the event log"),
+    only_if_live: bool = typer.Option(
+        True,
+        "--only-if-live/--no-only-if-live",
+        help="If enabled, skip tasks already in DONE/FAILED/CANCELLED/WAITING_HUMAN",
+    ),
+) -> None:
+    """
+    Force-stop one or more tasks that are stuck showing as 'running' in the dashboard.
+
+    This updates the task status in the repo SQLite log (.code_assist/db.sqlite3) and appends a TASK_FORCE_STOPPED event.
+    """
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+
+    desired = str(status or "").strip().upper()
+    allowed = {"FAILED", "CANCELLED", "DONE"}
+    if desired not in allowed:
+        raise typer.BadParameter(f"status must be one of: {', '.join(sorted(allowed))}")
+
+    stopped = {"DONE", "FAILED", "CANCELLED", "WAITING_HUMAN"}
+    results: list[dict[str, object]] = []
+    for tid in task_id:
+        tid = str(tid).strip()
+        if not tid:
+            continue
+        task = orch.log.get_task(tid)
+        if task is None:
+            results.append({"task_id": tid, "ok": False, "error": "unknown_task"})
+            continue
+        prev = str(task.status)
+        if bool(only_if_live) and prev in stopped:
+            results.append({"task_id": tid, "ok": True, "updated": False, "status": prev})
+            continue
+
+        task.status = desired  # type: ignore[assignment]
+        orch.log.upsert_task(task)
+        try:
+            orch.log.append(
+                Event(
+                    task_id=tid,
+                    type="TASK_FORCE_STOPPED",
+                    payload={"from": prev, "to": desired, "reason": (str(reason) if reason is not None else None)},
+                )
+            )
+        except Exception:
+            pass
+        results.append({"task_id": tid, "ok": True, "updated": True, "from": prev, "to": desired})
+
+    _echo_json({"repo": str(repo), "results": results})
 
 
 @app.command("task-diff")
@@ -928,6 +1087,22 @@ def artifact_prune(
         max_age_days=max_age_days,
         compress_logs=compress_logs,
     )
+    _echo_json(res.model_dump())
+
+
+@app.command("venv-prune")
+def venv_prune(
+    repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
+    keep_last_per_python: int = typer.Option(8, help="Keep the most recent N cached venvs per python version"),
+    max_age_days: Optional[int] = typer.Option(None, help="Also remove cached venvs older than N days"),
+) -> None:
+    """
+    Prune cached local venvs under .code_assist/venvs.
+    """
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+    venv_root = (orch.paths.state_dir / "venvs").resolve()
+    res = prune_venvs(venv_root=venv_root, keep_last_per_python=keep_last_per_python, max_age_days=max_age_days)
     _echo_json(res.model_dump())
 
 

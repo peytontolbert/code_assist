@@ -14,6 +14,7 @@ from code_assist.retrieval.tokenize import token_counts
 
 INDEX_SCHEMA_VERSION = 1
 MEMORY_SCHEMA_VERSION = 1
+SKILL_SCHEMA_VERSION = 1
 
 
 class SQLiteKnowledgeStore:
@@ -114,6 +115,76 @@ class SQLiteKnowledgeStore:
 
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS skill_artifacts (
+                  id TEXT PRIMARY KEY,
+                  task_type TEXT NOT NULL,
+                  objective TEXT NOT NULL,
+                  failure_text TEXT NOT NULL,
+                  query_tokens_json TEXT NOT NULL,
+                  patch_text TEXT NOT NULL,
+                  verifier_profile TEXT,
+                  verifier_summary_json TEXT NOT NULL,
+                  contract_json TEXT NOT NULL,
+                  preconditions_json TEXT NOT NULL,
+                  replay_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_skill_task_type ON skill_artifacts(task_type)")
+
+            # Skill transfer verification runs (explicit transfer gates).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS skill_transfer_runs (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  skill_id TEXT NOT NULL,
+                  repo_head TEXT,
+                  repo_dirty INTEGER NOT NULL,
+                  lockfile_hashes_json TEXT NOT NULL,
+                  verify_profile TEXT,
+                  verdict_status TEXT NOT NULL,
+                  failed_gates_json TEXT NOT NULL,
+                  primary_error TEXT,
+                  envcapsule_path TEXT,
+                  replay_path TEXT,
+                  created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_skill_transfer_skill_id ON skill_transfer_runs(skill_id)")
+
+            # Transfer groups (matrix runs): one logical transfer can have multiple profile runs.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS skill_transfer_groups (
+                  group_id TEXT PRIMARY KEY,
+                  skill_id TEXT NOT NULL,
+                  profiles_json TEXT NOT NULL,
+                  overall_status TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_skill_transfer_groups_skill_id ON skill_transfer_groups(skill_id)")
+
+            # Best-effort schema evolution for older DBs: add columns if missing.
+            # (SQLite has no IF NOT EXISTS for ALTER COLUMN; we introspect and then ALTER.)
+            try:
+                cols = [str(r[1]) for r in conn.execute("PRAGMA table_info(skill_transfer_runs)").fetchall()]
+                def _add(col: str, decl: str) -> None:
+                    if col not in cols:
+                        conn.execute(f"ALTER TABLE skill_transfer_runs ADD COLUMN {decl}")
+                        cols.append(col)
+                _add("group_id", "group_id TEXT")
+                _add("label", "label TEXT")
+                _add("transfer_task_id", "transfer_task_id TEXT")
+                _add("run_key", "run_key TEXT")
+            except Exception:
+                pass
+
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS proposal_runs (
                   task_id TEXT NOT NULL,
                   proposal_key TEXT NOT NULL,
@@ -127,6 +198,16 @@ class SQLiteKnowledgeStore:
                 """
             )
 
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS repo_world_model (
+                  key TEXT PRIMARY KEY,
+                  value_json TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                )
+                """
+            )
+
             # Meta defaults (idempotent).
             conn.execute(
                 "INSERT OR IGNORE INTO repo_index_meta (key, value) VALUES (?, ?)",
@@ -136,6 +217,33 @@ class SQLiteKnowledgeStore:
                 "INSERT OR IGNORE INTO repo_index_meta (key, value) VALUES (?, ?)",
                 ("memory_schema_version", str(MEMORY_SCHEMA_VERSION)),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO repo_index_meta (key, value) VALUES (?, ?)",
+                ("skill_schema_version", str(SKILL_SCHEMA_VERSION)),
+            )
+
+    # ---------- World model ----------
+
+    def set_world_model(self, *, value: dict[str, Any], key: str = "latest") -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO repo_world_model (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (str(key), json.dumps(value, separators=(",", ":"), ensure_ascii=False), utc_now().isoformat()),
+            )
+
+    def get_world_model(self, *, key: str = "latest") -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT value_json FROM repo_world_model WHERE key=?", (str(key),)).fetchone()
+        if not row:
+            return None
+        try:
+            obj = json.loads(row[0])
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
 
     # ---------- Proposal run metadata ----------
 
@@ -196,6 +304,291 @@ class SQLiteKnowledgeStore:
                 ),
             )
 
+    # ---------- Skill artifacts ----------
+
+    def add_skill_artifact(
+        self,
+        *,
+        skill_id: str,
+        task_type: str,
+        objective: str,
+        failure_text: str,
+        patch_text: str,
+        verifier_profile: str | None,
+        verifier_summary: dict[str, Any],
+        contract: dict[str, Any],
+        preconditions: dict[str, Any],
+        replay: dict[str, Any],
+    ) -> None:
+        """
+        Store a "proof-carrying" skill artifact.
+        """
+        # Query tokens are used for retrieval (objective + failure text is a good proxy).
+        q = "\n".join([objective or "", failure_text or ""]).strip()
+        qtoks = token_counts(q, max_terms=256)
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO skill_artifacts
+                  (id, task_type, objective, failure_text, query_tokens_json, patch_text,
+                   verifier_profile, verifier_summary_json, contract_json, preconditions_json, replay_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(skill_id),
+                    str(task_type),
+                    str(objective or ""),
+                    str(failure_text or ""),
+                    json.dumps(qtoks, separators=(",", ":"), ensure_ascii=False),
+                    str(patch_text or ""),
+                    (str(verifier_profile) if verifier_profile else None),
+                    json.dumps(verifier_summary or {}, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(contract or {}, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(preconditions or {}, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(replay or {}, separators=(",", ":"), ensure_ascii=False),
+                    utc_now().isoformat(),
+                ),
+            )
+
+    def retrieve_skill_artifacts(
+        self,
+        *,
+        task_type: str,
+        query_text: str,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """
+        Small-N retrieval; scans only matching task_type rows.
+        """
+        qtoks = token_counts(query_text or "", max_terms=128)
+        if not qtoks:
+            return []
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, objective, failure_text, query_tokens_json, patch_text, verifier_profile,
+                       verifier_summary_json, contract_json, preconditions_json, replay_json, created_at
+                FROM skill_artifacts
+                WHERE task_type=?
+                ORDER BY created_at DESC
+                LIMIT 500
+                """,
+                (task_type,),
+            ).fetchall()
+        if not rows:
+            return []
+
+        # Compute IDF over this slice (good enough; deterministic).
+        df: dict[str, int] = {}
+        mem_tokens: list[dict[str, int]] = []
+        for r in rows:
+            try:
+                toks = json.loads(r[3]) if r[3] else {}
+            except Exception:
+                toks = {}
+            if not isinstance(toks, dict):
+                toks = {}
+            mem_tokens.append(toks)
+            for term in toks.keys():
+                df[term] = df.get(term, 0) + 1
+        n = len(rows)
+
+        def idf(term: str) -> float:
+            return math.log((n + 1) / (df.get(term, 0) + 1)) + 1.0
+
+        scored: list[tuple[float, int]] = []
+        for i, toks in enumerate(mem_tokens):
+            s = 0.0
+            for term, qv in qtoks.items():
+                tv = toks.get(term)
+                if not tv:
+                    continue
+                s += float(qv) * float(tv) * idf(term)
+            if s > 0:
+                scored.append((s, i))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+
+        out: list[dict[str, Any]] = []
+        for score, i in scored[: max(0, limit)]:
+            r = rows[i]
+            out.append(
+                {
+                    "score": float(score),
+                    "skill_id": r[0],
+                    "objective": r[1],
+                    "failure_text": (r[2] or "")[:4000],
+                    "patch_text": (r[4] or "")[:12000],
+                    "verifier_profile": r[5],
+                    "verifier_summary": json.loads(r[6]) if r[6] else {},
+                    "contract": json.loads(r[7]) if r[7] else {},
+                    "preconditions": json.loads(r[8]) if r[8] else {},
+                    "replay": json.loads(r[9]) if r[9] else {},
+                    "created_at": r[10],
+                }
+            )
+        return out
+
+    def get_skill_artifact(self, *, skill_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, task_type, objective, failure_text, patch_text, verifier_profile,
+                       verifier_summary_json, contract_json, preconditions_json, replay_json, created_at
+                FROM skill_artifacts
+                WHERE id=?
+                """,
+                (str(skill_id),),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return {
+                "skill_id": row[0],
+                "task_type": row[1],
+                "objective": row[2],
+                "failure_text": row[3],
+                "patch_text": row[4],
+                "verifier_profile": row[5],
+                "verifier_summary": json.loads(row[6]) if row[6] else {},
+                "contract": json.loads(row[7]) if row[7] else {},
+                "preconditions": json.loads(row[8]) if row[8] else {},
+                "replay": json.loads(row[9]) if row[9] else {},
+                "created_at": row[10],
+            }
+        except Exception:
+            return None
+
+    def add_skill_transfer_run(
+        self,
+        *,
+        skill_id: str,
+        group_id: str | None = None,
+        label: str | None = None,
+        transfer_task_id: str | None = None,
+        run_key: str | None = None,
+        repo_head: str | None,
+        repo_dirty: bool,
+        lockfile_hashes: dict[str, str],
+        verify_profile: str | None,
+        verdict_status: str,
+        failed_gates: list[str],
+        primary_error: str | None,
+        envcapsule_path: str | None,
+        replay_path: str | None,
+    ) -> int:
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO skill_transfer_runs
+                  (skill_id, group_id, label, transfer_task_id, run_key,
+                   repo_head, repo_dirty, lockfile_hashes_json, verify_profile,
+                   verdict_status, failed_gates_json, primary_error, envcapsule_path, replay_path, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(skill_id),
+                    (str(group_id) if group_id else None),
+                    (str(label) if label else None),
+                    (str(transfer_task_id) if transfer_task_id else None),
+                    (str(run_key) if run_key else None),
+                    (str(repo_head) if repo_head else None),
+                    1 if bool(repo_dirty) else 0,
+                    json.dumps(lockfile_hashes or {}, separators=(",", ":"), ensure_ascii=False),
+                    (str(verify_profile) if verify_profile else None),
+                    str(verdict_status),
+                    json.dumps(list(failed_gates or []), separators=(",", ":"), ensure_ascii=False),
+                    (str(primary_error) if primary_error else None),
+                    (str(envcapsule_path) if envcapsule_path else None),
+                    (str(replay_path) if replay_path else None),
+                    utc_now().isoformat(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def add_skill_transfer_group(self, *, group_id: str, skill_id: str, profiles: list[str], overall_status: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO skill_transfer_groups
+                  (group_id, skill_id, profiles_json, overall_status, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    str(group_id),
+                    str(skill_id),
+                    json.dumps(list(profiles or []), separators=(",", ":"), ensure_ascii=False),
+                    str(overall_status),
+                    utc_now().isoformat(),
+                ),
+            )
+
+    def list_skill_transfer_groups(self, *, skill_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT group_id, profiles_json, overall_status, created_at
+                FROM skill_transfer_groups
+                WHERE skill_id=?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (str(skill_id), int(limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for gid, prof_json, st, created in rows:
+            try:
+                out.append(
+                    {
+                        "group_id": str(gid),
+                        "profiles": json.loads(prof_json) if prof_json else [],
+                        "overall_status": str(st),
+                        "created_at": created,
+                    }
+                )
+            except Exception:
+                continue
+        return out
+
+    def list_skill_transfer_runs(self, *, skill_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, group_id, label, transfer_task_id, run_key,
+                       repo_head, repo_dirty, lockfile_hashes_json, verify_profile,
+                       verdict_status, failed_gates_json, primary_error, envcapsule_path, replay_path, created_at
+                FROM skill_transfer_runs
+                WHERE skill_id=?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (str(skill_id), int(limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                out.append(
+                    {
+                        "id": int(r[0]),
+                        "group_id": r[1],
+                        "label": r[2],
+                        "transfer_task_id": r[3],
+                        "run_key": r[4],
+                        "repo_head": r[5],
+                        "repo_dirty": bool(int(r[6] or 0)),
+                        "lockfile_hashes": json.loads(r[7]) if r[7] else {},
+                        "verify_profile": r[8],
+                        "verdict_status": r[9],
+                        "failed_gates": json.loads(r[10]) if r[10] else [],
+                        "primary_error": r[11],
+                        "envcapsule_path": r[12],
+                        "replay_path": r[13],
+                        "created_at": r[14],
+                    }
+                )
+            except Exception:
+                continue
+        return out
+
     def retrieve_episodic_memory(
         self,
         *,
@@ -228,7 +621,12 @@ class SQLiteKnowledgeStore:
         df: dict[str, int] = {}
         mem_tokens: list[dict[str, int]] = []
         for r in rows:
-            toks = json.loads(r[3]) if r[3] else {}
+            try:
+                toks = json.loads(r[3]) if r[3] else {}
+            except Exception:
+                toks = {}
+            if not isinstance(toks, dict):
+                toks = {}
             mem_tokens.append(toks)
             for term in toks.keys():
                 df[term] = df.get(term, 0) + 1

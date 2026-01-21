@@ -1,0 +1,51 @@
+version: 1
+
+# Test Catalog
+# ============
+#
+# Purpose:
+# - Document how to run all tests in this repo in a single, configurable place.
+# - Make it easy to add new *suites* (bulk runs) without changing docs/scripts elsewhere.
+#
+# Notes:
+# - Most tests are grouped by directory (`tests/unit`, `tests/integration`, `tests/e2e`).
+#   Adding a new test file under those directories automatically becomes part of the suite.
+# - Marker filtering is supported for cross-cutting subsets (see `pyproject.toml` markers).
+#
+# Schema:
+# - suites: list of entries
+#   - id: stable identifier (used by the runner)
+#   - description: human-friendly summary
+#   - command: argv list to execute (relative to repo root)
+#
+
+suites:
+  - id: unit
+    description: "Fast, hermetic unit tests (directory-based)"
+    command: ["pytest", "tests/unit"]
+
+  - id: integration
+    description: "Multi-component tests (filesystem/git/sqlite, etc.) (directory-based)"
+    command: ["pytest", "tests/integration"]
+
+  - id: e2e
+    description: "End-to-end workflow tests (slowest) (directory-based)"
+    command: ["pytest", "tests/e2e"]
+
+  - id: all
+    description: "All tests (unit + integration + e2e)"
+    command: ["pytest"]
+
+  - id: not-e2e
+    description: "Everything except e2e (marker-based)"
+    command: ["pytest", "-m", "not e2e"]
+
+  - id: not-slow
+    description: "Everything except tests marked slow (marker-based)"
+    command: ["pytest", "-m", "not slow"]
+
+  - id: contract
+    description: "Contract tests (marker-based)"
+    command: ["pytest", "-m", "contract"]
+
+

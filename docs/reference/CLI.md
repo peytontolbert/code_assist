@@ -106,4 +106,71 @@ Artifacts (audit-friendly, machine queryable):
 - **New profiles are optional**: `general_strict`, `docs_strict`, and `contracts_strict` are added only if missing.
 - **Legacy flag deprecation**: `--legacy-single-step` exists as an escape hatch; plan to migrate automation to the DAG default and treat the legacy flag as temporary.
 
+### Command reference (selected)
+
+Repo/config:
+
+- `init`: initialize `.code_assist` state in a repo
+- `config-show`: print the resolved config + path
+
+Task lifecycle + logs:
+
+- `task-create`: create a task
+- `task-list`: list tasks in the repo log
+- `task-run`: run a task (default: plan + DAG)
+- `task-run-dag`: run a task using the DAG runner (explicit)
+- `task-verify`: run verification only for a task
+- `task-plan`: generate and persist a plan using a planner agent
+- `task-status`: show task + worktree + last verdict summary
+- `task-open`: show worktree path + branch + verdict
+- `task-diff`: print `git diff` for the task worktree
+- `task-logs`: print `verdict.json` or a gate log (supports `--follow`)
+- `task-events`: list or stream task events (supports `--follow`)
+- `task-message`: append a single human-in-loop message
+- `task-messages`: list recent human-in-loop messages
+- `task-question`: record a human question (oracle/human)
+- `task-answer`: answer a pending human question (oracle/human)
+- `task-process-start|list|stop|logs`: manage a long-lived process inside the task worktree
+- `task-resume`: resume a task run with new params
+- `task-rollback`: revert the task merge commit
+- `task-clean`: remove the task worktree (optionally delete branch)
+- `task-prune`: prune old task worktrees/artifacts
+- `task-force-stop`: force terminal status for stuck tasks
+
+Agents + planners:
+
+- `agent-list`: list work agents (built-ins + plugins)
+- `planner-list`: list planner agents (built-ins + plugins)
+- `agent-stats`: show per-agent success stats
+
+Profiles + verification:
+
+- `profile-list`: list verification profiles in `.code_assist/profiles`
+
+Artifacts + retention:
+
+- `artifact-prune`: prune task artifacts (optionally by age)
+- `venv-prune`: prune cached venvs under `.code_assist/venvs`
+
+Queue + automation:
+
+- `worker-enqueue`: enqueue a task run (worker queue)
+- `worker-run-next`: run the next queued item
+- `ci-matrix`: emit a GitHub Actions matrix JSON for CI
+
+Incidents + skills:
+
+- `incident-create|triage|mitigate|learn|regression`: write incident lifecycle artifacts
+- `skill-transfer`: replay a promoted skill on a clean worktree
+- `skill-transfer-list`: list skill transfer runs
+- `skill-transfer-groups`: list grouped transfer runs
+
+Metrics + budget:
+
+- `metrics`: compute lightweight metrics (repo or task)
+- `budget`: show daily spend vs budget
+
+Oracle traces:
+
+- `oracle-trace-record`: write a golden/differential/metamorphic trace record
 

@@ -54,6 +54,10 @@ def test_dashboard_fs_list_root_and_symlink_escape_filtered(tmp_path: Path) -> N
     r = client.get("/api/fs/list", params={"path": "/"})
     assert r.status_code == 400
 
+    # Regression: reject traversal attempts even when separators are backslashes.
+    r2 = client.get("/api/fs/list", params={"path": "..\\outside"})
+    assert r2.status_code == 400
+
 
 def test_dashboard_add_project_requires_git_repo(tmp_path: Path) -> None:
     pytest.importorskip("fastapi")

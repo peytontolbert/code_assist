@@ -66,11 +66,32 @@ class FileWorkerQueue:
         lines = [ln for ln in self.path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if not lines:
             return None
-        first = json.loads(lines[0])
-        rest = lines[1:]
-        self.path.write_text("\n".join(rest) + ("\n" if rest else ""), encoding="utf-8")
-        if not isinstance(first, dict):
-            return None
-        return WorkItem.model_validate(first)
+        # Be resilient to partial writes or manual edits: drop malformed lines until we find
+        # a valid WorkItem object, or exhaust the queue.
+        idx = 0
+        while idx < len(lines):
+            ln = lines[idx]
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                idx += 1
+                continue
+            if not isinstance(obj, dict):
+                idx += 1
+                continue
+            try:
+                item = WorkItem.model_validate(obj)
+            except Exception:
+                idx += 1
+                continue
+
+            # Consume everything up to and including this line.
+            rest = lines[idx + 1 :]
+            self.path.write_text("\n".join(rest) + ("\n" if rest else ""), encoding="utf-8")
+            return item
+
+        # No valid work items found; drop the junk to avoid getting stuck.
+        self.path.write_text("", encoding="utf-8")
+        return None
 
 

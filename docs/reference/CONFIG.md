@@ -52,6 +52,88 @@ hf_local:
 
 routing:
   preferred_agents: ["openai_compat", "hf_local", "mock"]
+
+domain_knowledge:
+  enabled: true
+  include_globs:
+    - docs/**/*.md
+    - spec/**/*.md
+    - adr/**/*.md
+    - adrs/**/*.md
+    - design/**/*.md
+    - rfc/**/*.md
+    - README.md
+  always_include_globs:
+    - docs/spec/**/*.md
+    - spec/**/*.md
+    - README.md
+  tracked_only: true
+  include_dependency_manifests: true
+  max_files: 25
+  max_file_bytes: 120000
+  top_k_snippets: 8
+  max_excerpt_chars: 4000
+
+orchestrator_docs:
+  enabled: true
+  root_dir: .code_assist/orchestrator_docs
+  include_globs: ["**/*.md", "**/*.txt", "**/*.json"]
+  max_files: 15
+  max_file_bytes: 120000
+  max_excerpt_chars: 4000
+
+world_model:
+  enabled: true
+  max_python_files: 500
+  max_file_bytes: 200000
+  max_import_edges: 5000
+  max_test_files: 500
+  max_spec_files: 200
+  max_spec_blocks: 500
+
+planning_search:
+  enabled: false
+  max_patterns: 8
+  max_hits_per_pattern: 50
+  timeout_seconds: 8
+
+oracle_confidence:
+  enabled: true
+  minimum_required: 0.0
+
+oracle_coverage_budget:
+  enabled: true
+  min_acceptance_blocks: 0
+  min_invariant_blocks: 0
+  min_golden_trace_cases: 0
+  min_differential_cases: 0
+  min_fuzz_iterations: 0
+  coverage_threshold: null
+  critical_module_globs: []
+
+dual_control:
+  enabled: false
+  minimum_approvals: 2
+  scopes: ["promotion"]
+  apply_to_task_types: ["deploy", "security"]
+
+learning_value_scheduler:
+  enabled: true
+  stable_passes_before_soak: 1
+  history_limit: 200
+
+stuckness_guardrail:
+  enabled: true
+  same_failure_signature_attempts: 3
+  confidence_plateau_attempts: 3
+  confidence_epsilon: 0.01
+  no_new_evidence_attempts: 3
+  flake_streak_attempts: 3
+  no_failed_gate_reduction_attempts: 3
+  require_evidence_patch: true
+  stuck_max_loc_delta: 400
+  ask_human_after_stuck_events: 2
+  escalate_model_after_stuck_events: 1
 ```
 
 ### Domain knowledge (repo-authored docs)
@@ -75,4 +157,25 @@ This avoids mixing “repo truth” with “AI-produced internal notes” while 
 - the orchestrator executes bounded, read-only searches (deterministic + auditable)
 - results are embedded into `planning_context_pack.json` before the final plan is proposed
 
+### World model (persistent repo summary)
+
+`world_model` builds a compact, structured summary of the repo (stored in SQLite) that can be injected into context packs to reduce repeated discovery work. It is bounded by file/graph limits to stay deterministic.
+
+### Oracle confidence and coverage budgets
+
+`oracle_confidence` lets the orchestrator compute a confidence score and optionally enforce a minimum.
+
+`oracle_coverage_budget` defines best-effort “coverage as a contract” targets. A task can fail even if verification gates pass when these budgets are too thin.
+
+### Dual-control approvals
+
+`dual_control` lets you require multiple independent approvals (recorded as `ORACLE_APPROVAL` events) before a PASS verdict is accepted for specific task types/scopes.
+
+### Learning value scheduler (LVS)
+
+`learning_value_scheduler` re-orders verification gates based on expected information gain vs cost, while respecting coverage/confidence requirements and evaluation budgets.
+
+### Stuckness guardrail
+
+`stuckness_guardrail` detects repeated failures or lack of progress and enforces an escalation ladder (e.g., require evidence patches, cap churn, ask for human input).
 

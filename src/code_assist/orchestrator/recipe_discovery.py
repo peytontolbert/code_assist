@@ -95,62 +95,93 @@ def guess_setup_steps(*, repo_root: Path, sandbox: SandboxSpec | None, venv_root
             venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
 
-            # Only include install steps if we have something concrete to install.
-            steps: list[SetupSpec] = []
-            steps.append(
-                SetupSpec(
-                    name="python_venv",
-                    cmd=[sys.executable, "-m", "venv", str(venv_dir)],
-                    timeout_seconds=180,
-                    skip_if_missing=False,
+            # One idempotent setup step:
+            # - Creates the venv if missing
+            # - Installs deps once per hashed venv (marker file)
+            marker = venv_dir / ".code_assist_ready.json"
+            prep_script = textwrap.dedent(
+                f"""
+                import json
+                import os
+                import subprocess
+                import sys
+                import time
+                from pathlib import Path
+
+                venv_dir = Path({str(venv_dir)!r})
+                venv_python = Path({str(venv_python)!r})
+                marker = Path({str(marker)!r})
+                has_reqs = bool({has_reqs!r})
+
+                def run(cmd):
+                    env = os.environ.copy()
+                    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+                    env.setdefault("PIP_NO_INPUT", "1")
+                    p = subprocess.run(cmd, cwd=".", env=env, capture_output=True, text=True)
+                    if p.stdout:
+                        sys.stdout.write(p.stdout)
+                    if p.stderr:
+                        sys.stderr.write(p.stderr)
+                    return p
+
+                if marker.exists() and venv_python.exists():
+                    # Fast path: this hashed venv was already prepared successfully.
+                    sys.stdout.write(f"venv ready: {{venv_dir}}\\n")
+                    sys.exit(0)
+
+                # Ensure the venv exists (idempotent).
+                p = run([sys.executable, "-m", "venv", str(venv_dir)])
+                if p.returncode != 0:
+                    sys.exit(p.returncode)
+
+                # Ensure pytest is available for the default verify profiles, even when the repo doesn't
+                # ship a requirements.txt. Prefer installing dev extras when available.
+                candidates = [
+                    [str(venv_python), "-m", "pip", "install", "-e", ".[dev]"],
+                    [str(venv_python), "-m", "pip", "install", "-e", "."],
+                    [str(venv_python), "-m", "pip", "install", "pytest"],
+                ]
+                last = None
+                for cmd in candidates:
+                    last = run(cmd)
+                    if last.returncode == 0:
+                        break
+                if last is None or last.returncode != 0:
+                    sys.exit(1 if last is None else last.returncode)
+
+                # Optional requirements.txt install (common in simple repos).
+                if has_reqs:
+                    req = run([str(venv_python), "-m", "pip", "install", "-r", "requirements.txt"])
+                    if req.returncode != 0:
+                        sys.exit(req.returncode)
+
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(
+                    json.dumps(
+                        {{
+                            "created_at_ms": int(time.time() * 1000),
+                            "python": str(venv_python),
+                            "deps_hash": {deps_hash!r},
+                            "has_requirements_txt": has_reqs,
+                        }},
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\\n",
+                    encoding="utf-8",
                 )
-            )
-            # Ensure pytest is available for the default verify profiles, even when the repo doesn't
-            # ship a requirements.txt. Prefer installing dev extras when available.
-            steps.append(
+                sys.stdout.write(f"venv prepared: {{venv_dir}}\\n")
+                """
+            ).strip()
+
+            steps: list[SetupSpec] = [
                 SetupSpec(
-                    name="python_bootstrap_deps",
-                    cmd=[
-                        str(venv_python),
-                        "-c",
-                        textwrap.dedent(
-                            """
-                            import subprocess, sys
-
-                            def run(cmd):
-                                return subprocess.run(cmd, cwd=".", capture_output=True, text=True)
-
-                            candidates = [
-                                [sys.executable, "-m", "pip", "install", "-e", ".[dev]"],
-                                [sys.executable, "-m", "pip", "install", "-e", "."],
-                                [sys.executable, "-m", "pip", "install", "pytest"],
-                            ]
-
-                            last = None
-                            for cmd in candidates:
-                                last = run(cmd)
-                                if last.returncode == 0:
-                                    sys.exit(0)
-                            # If all candidates fail, surface the final error.
-                            sys.stderr.write((last.stderr or last.stdout or "pip install failed") + "\\n")
-                            sys.exit(last.returncode if last is not None else 1)
-                            """
-                        ).strip(),
-                    ],
+                    name="python_env_prepare",
+                    cmd=[sys.executable, "-c", prep_script],
                     timeout_seconds=1800,
                     skip_if_missing=False,
                 )
-            )
-            if has_reqs:
-                steps.append(
-                    SetupSpec(
-                        name="pip_install",
-                        cmd=[str(venv_python), "-m", "pip", "install", "-r", "requirements.txt"],
-                        timeout_seconds=1800,
-                        # If requirements.txt disappears, don't fail setup.
-                        skip_if_missing=True,
-                    )
-                )
+            ]
 
             extra_env["VIRTUAL_ENV"] = str(venv_dir)
             old_path = os.environ.get("PATH", "")

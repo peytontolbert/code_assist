@@ -9,6 +9,7 @@ let openTabs = []; // [{ path, title, kind: 'file'|'diff', content }]
 let activeTab = null;
 let settings = { auto_accept: false, voice_mode: false, enable_risk_bundles: false };
 let selectedTreePath = null; // currently-open file path (relative to workspace root)
+let showHiddenFiles = false;
 let monacoEditor = null;
 let monacoReady = false;
 let monacoState = 'init'; // init|loading|ready|error|unavailable
@@ -24,13 +25,40 @@ const SIDEBAR_TAB_KEY = 'code_assist_sidebar_tab_v1';
 function el(id) { return document.getElementById(id); }
 function fmt(o) { return JSON.stringify(o, null, 2); }
 
+function loadShowHidden() {
+  try {
+    showHiddenFiles = (localStorage.getItem('ca_show_hidden') === '1');
+  } catch (e) {
+    showHiddenFiles = false;
+  }
+  try {
+    const t = el('tog_hidden');
+    if (t) t.setAttribute('aria-pressed', showHiddenFiles ? 'true' : 'false');
+  } catch (e) {}
+}
+
+function toggleShowHidden() {
+  showHiddenFiles = !showHiddenFiles;
+  try { localStorage.setItem('ca_show_hidden', showHiddenFiles ? '1' : '0'); } catch (e) {}
+  try {
+    const t = el('tog_hidden');
+    if (t) t.setAttribute('aria-pressed', showHiddenFiles ? 'true' : 'false');
+  } catch (e) {}
+  try { refreshWorkspace(); } catch (e) {}
+}
+
 function _ctxKey() {
   // When no task is selected, we keep "pending" context for the next created task.
   return selectedTaskId ? `task:${selectedTaskId}` : 'new';
 }
 
 function _escapeHtml(s) {
-  return String(s || '').replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+  return String(s || '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 function _appendLiveMessageHtml(html) {
@@ -176,16 +204,39 @@ function renderChatContext() {
     return;
   }
   host.style.display = 'flex';
-  const safeList = contextFiles.map(p => _escapeHtml(p));
-  host.innerHTML =
-    `<span class="ctxLabel mono">Context</span>` +
-    safeList.map((p, i) => (
-      `<span class="ctxChip mono" title="${p}" data-path="${p}">
-         <span class="name">${p}</span>
-         <button class="x" title="Remove" data-rm="${p}">×</button>
-       </span>`
-    )).join('') +
-    `<button class="ctxClear mono" id="ctxClearBtn" title="Clear context">Clear</button>`;
+  host.innerHTML = '';
+  const label = document.createElement('span');
+  label.className = 'ctxLabel mono';
+  label.textContent = 'Context';
+  host.appendChild(label);
+
+  for (const p of contextFiles) {
+    const chip = document.createElement('span');
+    chip.className = 'ctxChip mono';
+    chip.title = p;
+    chip.dataset.path = p;
+
+    const nm = document.createElement('span');
+    nm.className = 'name';
+    nm.textContent = p;
+    chip.appendChild(nm);
+
+    const btn = document.createElement('button');
+    btn.className = 'x';
+    btn.title = 'Remove';
+    btn.dataset.rm = p;
+    btn.textContent = '×';
+    chip.appendChild(btn);
+
+    host.appendChild(chip);
+  }
+
+  const clearBtnEl = document.createElement('button');
+  clearBtnEl.className = 'ctxClear mono';
+  clearBtnEl.id = 'ctxClearBtn';
+  clearBtnEl.title = 'Clear context';
+  clearBtnEl.textContent = 'Clear';
+  host.appendChild(clearBtnEl);
 
   // Bind interactions.
   for (const chip of host.querySelectorAll('.ctxChip')) {
@@ -293,10 +344,19 @@ function renderRecentProjects() {
   for (const path of recents) {
     const row = document.createElement('div');
     row.className = 'recentItem mono';
-    row.innerHTML = `<div class="path" title="${path.replaceAll('&','&amp;').replaceAll('<','&lt;')}">${path.replaceAll('&','&amp;').replaceAll('<','&lt;')}</div>
-                     <div class="actions">
-                       <button class="iconBtn" title="Remove">×</button>
-                     </div>`;
+    const pdiv = document.createElement('div');
+    pdiv.className = 'path';
+    pdiv.title = path;
+    pdiv.textContent = path;
+    row.appendChild(pdiv);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const rm = document.createElement('button');
+    rm.className = 'iconBtn';
+    rm.title = 'Remove';
+    rm.textContent = '×';
+    actions.appendChild(rm);
+    row.appendChild(actions);
     row.onclick = async () => {
       // Add the project back to the server list (idempotent-ish on the client side).
       try {
@@ -319,7 +379,7 @@ function renderRecentProjects() {
       }
     };
     // Remove button should not trigger open.
-    row.querySelector('button').onclick = (ev) => {
+    rm.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       const next = loadRecentProjects().filter(x => x !== path);
@@ -655,7 +715,14 @@ function renderFsList(entries) {
   for (const it of entries) {
     const d = document.createElement('div');
     d.className = 'fsItem';
-    d.innerHTML = `<div class="name mono">${it.name}</div><div class="hint">open</div>`;
+    const nm = document.createElement('div');
+    nm.className = 'name mono';
+    nm.textContent = String(it.name || '');
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    hint.textContent = 'open';
+    d.appendChild(nm);
+    d.appendChild(hint);
     d.onclick = () => fsRefresh(it.path);
     root.appendChild(d);
   }
@@ -839,6 +906,22 @@ async function stopNow() {
   }
 }
 
+async function forceStopTask() {
+  if (!selectedProjectId || !selectedTaskId) return;
+  if (!confirm('Force-stop ' + selectedTaskId + ' (mark FAILED)? This is a manual override for stuck tasks.')) return;
+  try {
+    const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(selectedTaskId)}/force-stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'FAILED', reason: 'manual force-stop via dashboard' }),
+    });
+    alert('Force-stopped: ' + JSON.stringify(out, null, 2));
+    try { await refreshTasks(); } catch (e) {}
+  } catch (e) {
+    alert('Force-stop failed: ' + (e && e.message ? e.message : String(e)));
+  }
+}
+
 async function clearTask() {
   if (!selectedProjectId || !selectedTaskId) return;
   if (!confirm('Clear task worktree/logs for ' + selectedTaskId + '? History will be preserved.')) return;
@@ -915,7 +998,14 @@ function renderTabs() {
     const d = document.createElement('div');
     d.className = 'tab mono';
     d.setAttribute('aria-selected', (activeTab && activeTab.path === t.path && activeTab.kind === t.kind) ? 'true' : 'false');
-    d.innerHTML = `<span>${t.kind === 'diff' ? 'Diff' : tabTitleFromPath(t.path)}</span><span class="x" title="Close">×</span>`;
+    const title = document.createElement('span');
+    title.textContent = (t.kind === 'diff' ? 'Diff' : tabTitleFromPath(t.path));
+    const x = document.createElement('span');
+    x.className = 'x';
+    x.title = 'Close';
+    x.textContent = '×';
+    d.appendChild(title);
+    d.appendChild(x);
     d.onclick = (ev) => {
       const x = ev.target && (ev.target.classList && ev.target.classList.contains('x'));
       if (x) { closeTab(t); return; }
@@ -1030,7 +1120,14 @@ function renderTree(entries, holder) {
     if (it.kind === 'file' && selectedTreePath && it.path === selectedTreePath) {
       row.classList.add('selected');
     }
-    row.innerHTML = `<span class="icon">${it.kind === 'dir' ? '▸' : '•'}</span><span class="name">${it.name}</span>`;
+    const icon = document.createElement('span');
+    icon.className = 'icon';
+    icon.textContent = (it.kind === 'dir' ? '▸' : '•');
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = String(it.name || '');
+    row.appendChild(icon);
+    row.appendChild(name);
     li.appendChild(row);
     if (it.kind === 'dir') {
       const kids = document.createElement('ul');
@@ -1038,12 +1135,12 @@ function renderTree(entries, holder) {
       kids.style.display = 'none';
       row.onclick = async () => {
         const open = kids.style.display !== 'none';
-        if (open) { kids.style.display = 'none'; row.querySelector('.icon').textContent = '▸'; return; }
-        row.querySelector('.icon').textContent = '▾';
+        if (open) { kids.style.display = 'none'; icon.textContent = '▸'; return; }
+        icon.textContent = '▾';
         kids.style.display = 'block';
         // lazy load
         if (!kids.dataset.loaded) {
-          const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/workspace/list?task_id=${encodeURIComponent(selectedTaskId || '')}&path=${encodeURIComponent(it.path)}`);
+          const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/workspace/list?task_id=${encodeURIComponent(selectedTaskId || '')}&path=${encodeURIComponent(it.path)}&show_hidden=${showHiddenFiles ? '1' : '0'}`);
           kids.dataset.loaded = '1';
           renderTree(out.entries || [], kids);
         }
@@ -1070,7 +1167,7 @@ function renderTree(entries, holder) {
 async function refreshWorkspace() {
   if (!selectedProjectId) return;
   if (!workspacePath) await resolveWorkspaceRoot();
-  const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/workspace/list?task_id=${encodeURIComponent(selectedTaskId || '')}&path=`);
+  const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/workspace/list?task_id=${encodeURIComponent(selectedTaskId || '')}&path=&show_hidden=${showHiddenFiles ? '1' : '0'}`);
   renderTree(out.entries || [], el('file_tree'));
 }
 
@@ -1197,6 +1294,7 @@ function setupChatInput() {
 
 // Initial load
 tryInitMonaco();
+loadShowHidden();
 refreshAll();
 setInterval(refreshStatus, 2000);
 setupChatInput();

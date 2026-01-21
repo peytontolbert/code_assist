@@ -13,8 +13,9 @@ from code_assist.orchestrator.git_ops import git
 from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 from code_assist.orchestrator.models import PlanNode, Task, TaskPlan
 from code_assist.orchestrator.redaction import redact_json
-from code_assist.orchestrator.config import DomainKnowledgeSettings, OrchestratorDocsSettings
+from code_assist.orchestrator.config import DomainKnowledgeSettings, OrchestratorDocsSettings, WorldModelSettings
 from code_assist.orchestrator.adr_rfc import build_adr_index
+from code_assist.orchestrator.world_model import WorldModelBuilder
 from code_assist.retrieval.indexer import RepoIndexer
 from code_assist.retrieval.retriever import RepoRetriever
 
@@ -29,6 +30,7 @@ class ContextPackCompiler:
         knowledge: SQLiteKnowledgeStore | None = None,
         domain_knowledge: DomainKnowledgeSettings | None = None,
         orchestrator_docs: OrchestratorDocsSettings | None = None,
+        world_model: WorldModelSettings | None = None,
     ):
         self.repo = repo
         self.artifacts_dir = artifacts_dir
@@ -36,6 +38,7 @@ class ContextPackCompiler:
         self.knowledge = knowledge
         self.domain_knowledge = domain_knowledge or DomainKnowledgeSettings()
         self.orchestrator_docs = orchestrator_docs or OrchestratorDocsSettings()
+        self.world_model = world_model or WorldModelSettings()
         self._indexer = RepoIndexer(store=knowledge) if knowledge is not None else None
         self._retriever = RepoRetriever(store=knowledge) if knowledge is not None else None
 
@@ -106,7 +109,12 @@ class ContextPackCompiler:
             return txt[-limit_chars:]
 
         for ref in log_refs[:5]:
-            p = Path(ref)
+            # Security: only read log tails from within the artifacts directory (defense-in-depth).
+            try:
+                p = Path(ref).resolve(strict=False)
+                p.relative_to(self.artifacts_dir.resolve())
+            except Exception:
+                continue
             if p.exists():
                 failure_log_tails.append({"path": str(p), "tail": tail_text(p)})
 
@@ -171,13 +179,16 @@ class ContextPackCompiler:
             if shutil.which("rg") is None:
                 return []
             # Keep it deterministic and small.
-            proc = subprocess.run(
-                ["rg", "-n", "--no-heading", "--max-count", "50", pattern, "."],
-                cwd=str(worktree),
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
+            try:
+                proc = subprocess.run(
+                    ["rg", "-n", "--no-heading", "--max-count", "50", pattern, "."],
+                    cwd=str(worktree),
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+            except subprocess.TimeoutExpired:
+                return []
             if proc.returncode not in (0, 1):  # 1 = no matches
                 return []
             hits: list[dict[str, Any]] = []
@@ -222,6 +233,11 @@ class ContextPackCompiler:
                 except Exception:
                     pass
                 candidate = (worktree / rel).resolve()
+                # Security: only read snippets from files within the worktree.
+                try:
+                    candidate.relative_to(worktree.resolve())
+                except Exception:
+                    continue
                 if not candidate.exists() or not candidate.is_file():
                     continue
                 lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -240,6 +256,7 @@ class ContextPackCompiler:
 
         retrieval_snippets: list[dict[str, Any]] = []
         episodic_memory: list[dict[str, Any]] = []
+        skill_artifacts: list[dict[str, Any]] = []
         index_stats: dict[str, Any] | None = None
         if worktree is not None and self.knowledge is not None and self._indexer is not None and self._retriever is not None:
             try:
@@ -264,6 +281,9 @@ class ContextPackCompiler:
                     for h in hits
                 ]
                 episodic_memory = self.knowledge.retrieve_episodic_memory(
+                    task_type=task.task_type, query_text=query_text, limit=3
+                )
+                skill_artifacts = self.knowledge.retrieve_skill_artifacts(
                     task_type=task.task_type, query_text=query_text, limit=3
                 )
 
@@ -359,6 +379,7 @@ class ContextPackCompiler:
                 # Best-effort; keep pack compilation resilient.
                 retrieval_snippets = []
                 episodic_memory = []
+                skill_artifacts = []
                 index_stats = None
                 if dk.enabled:
                     dk_artifacts["errors"].append("domain_knowledge_failed")
@@ -452,6 +473,88 @@ class ContextPackCompiler:
         except Exception:
             incident = None
 
+        # --- World model (persistent, cached by HEAD) ---
+        world_model_obj: dict[str, Any] | None = None
+        if worktree is not None and bool(getattr(self.world_model, "enabled", True)):
+            head = ""
+            try:
+                head = git(worktree, ["rev-parse", "HEAD"], cwd=worktree).strip()
+            except Exception:
+                head = ""
+            dirty = False
+            try:
+                s = git(worktree, ["status", "--porcelain"], cwd=worktree)
+                dirty = bool((s or "").strip())
+            except Exception:
+                dirty = False
+            # Cache key must include HEAD so concurrent tasks on different commits don't overwrite each other.
+            # We also include dirty bit; but we only *persist/reuse* when clean (dirty worktrees can change without HEAD changing).
+            cache_key = f"head:{head}:dirty:{1 if dirty else 0}"
+            can_persist = bool(self.knowledge is not None and head and (not dirty))
+            if can_persist:
+                try:
+                    cached = self.knowledge.get_world_model(key=cache_key)
+                except Exception:
+                    cached = None
+                if isinstance(cached, dict) and cached:
+                    # Defensive validation: ensure cached entry matches this worktree's HEAD/dirty.
+                    try:
+                        git_meta = cached.get("git") if isinstance(cached.get("git"), dict) else {}
+                        cached_head = str((git_meta or {}).get("head") or "").strip()
+                        cached_dirty = bool((git_meta or {}).get("dirty"))
+                    except Exception:
+                        cached_head = ""
+                        cached_dirty = True
+                    if cached_head == head and (not cached_dirty):
+                        world_model_obj = cached
+                    else:
+                        # Treat invalid cached objects as a cache miss.
+                        cached = None
+
+                if world_model_obj is None:
+                    try:
+                        b = WorldModelBuilder(
+                            max_python_files=int(getattr(self.world_model, "max_python_files", 500)),
+                            max_file_bytes=int(getattr(self.world_model, "max_file_bytes", 200_000)),
+                            max_import_edges=int(getattr(self.world_model, "max_import_edges", 5000)),
+                            max_test_files=int(getattr(self.world_model, "max_test_files", 500)),
+                            max_spec_files=int(getattr(self.world_model, "max_spec_files", 200)),
+                            max_spec_blocks=int(getattr(self.world_model, "max_spec_blocks", 500)),
+                        )
+                        wm = b.build(worktree=worktree)
+                        # Persist only if the built model still matches the clean HEAD we keyed on.
+                        try:
+                            git_meta = wm.get("git") if isinstance(wm.get("git"), dict) else {}
+                            built_head = str((git_meta or {}).get("head") or "").strip()
+                            built_dirty = bool((git_meta or {}).get("dirty"))
+                        except Exception:
+                            built_head = ""
+                            built_dirty = True
+                        if built_head == head and (not built_dirty):
+                            self.knowledge.set_world_model(value=wm, key=cache_key)
+                            # Best-effort convenience alias for debugging/ops.
+                            try:
+                                self.knowledge.set_world_model(value=wm, key="latest")
+                            except Exception:
+                                pass
+                        world_model_obj = wm
+                    except Exception:
+                        world_model_obj = None
+            else:
+                # Dirty/unknown HEAD or no knowledge store: build best-effort but don't persist.
+                try:
+                    b = WorldModelBuilder(
+                        max_python_files=int(getattr(self.world_model, "max_python_files", 500)),
+                        max_file_bytes=int(getattr(self.world_model, "max_file_bytes", 200_000)),
+                        max_import_edges=int(getattr(self.world_model, "max_import_edges", 5000)),
+                        max_test_files=int(getattr(self.world_model, "max_test_files", 500)),
+                        max_spec_files=int(getattr(self.world_model, "max_spec_files", 200)),
+                        max_spec_blocks=int(getattr(self.world_model, "max_spec_blocks", 500)),
+                    )
+                    world_model_obj = b.build(worktree=worktree)
+                except Exception:
+                    world_model_obj = None
+
         # --- File hashes (evidence support) ---
         # Keep this small and deterministic: hash only files we already excerpt/include in the pack.
         file_hashes: dict[str, str] = {}
@@ -509,11 +612,13 @@ class ContextPackCompiler:
             "rg_queries": rg_queries,
             "retrieval_snippets": retrieval_snippets,
             "episodic_memory": episodic_memory,
+            "skill_artifacts": skill_artifacts,
             "index_stats": index_stats,
             "domain_knowledge": dk_artifacts,
             "orchestrator_docs": orch_docs,
             "planner_search": planner_search,
             "incident": incident,
+            "world_model": world_model_obj,
         }
 
         out_path = self.artifacts_dir / task.task_id / str(out_name)

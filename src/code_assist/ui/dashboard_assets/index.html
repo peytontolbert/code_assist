@@ -22,6 +22,7 @@
       <div class="sep"></div>
       <button class="btn small" onclick="runNow()">Run</button>
       <button class="btn danger small" onclick="stopNow()">Stop</button>
+      <button class="btn danger small" onclick="forceStopTask()">Force stop</button>
       <button class="btn secondary small" onclick="showDiff()">Diff</button>
       <div class="sep"></div>
       <span class="toggle" id="tog_auto" aria-pressed="false" onclick="toggleSetting('auto_accept')">Auto-accept</span>
@@ -40,6 +41,7 @@
           </div>
           <div class="row">
             <button class="btn secondary small" onclick="refreshWorkspace()">Refresh</button>
+            <span class="toggle" id="tog_hidden" aria-pressed="false" onclick="toggleShowHidden()">Show hidden</span>
           </div>
         </div>
         <div id="sidebarTabs">

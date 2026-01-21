@@ -71,7 +71,8 @@ def compute_risk_decision(
         "go.mod",
         "go.sum",
     }
-    dependency_changed = any((p in dep_files) for p in touched)
+    dep_files_l = {p.lower() for p in dep_files}
+    dependency_changed = any((p.lower() in dep_files_l) for p in touched)
     if dependency_changed:
         reasons.append("dependency_change")
 

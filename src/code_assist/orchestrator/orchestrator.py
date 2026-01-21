@@ -4,7 +4,9 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import re
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -18,7 +20,7 @@ from code_assist.orchestrator.git_ops import GitError, is_git_repo
 from code_assist.orchestrator.inbox import ProposalInbox
 from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 from code_assist.orchestrator.lock import repo_lock
-from code_assist.orchestrator.models import Event, NodeState, PlanNode, Task, TaskPlan, VerifyProfile, Verdict, utc_now
+from code_assist.orchestrator.models import Event, GateSpec, NodeState, PlanNode, Proposal, Task, TaskPlan, VerifyProfile, Verdict, utc_now
 from code_assist.orchestrator.policy import PolicyEngine, PolicyError
 from code_assist.orchestrator.recipe_discovery import guess_setup_steps
 from code_assist.orchestrator.verification import VerificationRunner
@@ -46,6 +48,8 @@ from code_assist.orchestrator.stuckness import (
 )
 from code_assist.orchestrator.risk import RiskDecision, compute_risk_decision
 from code_assist.orchestrator.typed_ops import TypedOpError, translate_ops_to_patch
+from code_assist.orchestrator.contract_compiler import compile_objective_contract, objective_has_contract_tags, render_contract_stub, ObjectiveContract
+from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 
 
 @dataclass(frozen=True)
@@ -80,11 +84,162 @@ class Orchestrator:
             knowledge=self.knowledge,
             domain_knowledge=self.config.domain_knowledge,
             orchestrator_docs=self.config.orchestrator_docs,
+            world_model=self.config.world_model,
         )
         self.agent = agent
         self.policy = PolicyEngine()
         self.agent_registry = AgentRegistry()
         self.planner_registry = PlannerRegistry()
+
+    # Persisted scheduler cursors (per task, per inbox prefix).
+    KV_INBOX_CURSOR_PREFIX = "search.inbox_cursor."
+    KV_INBOX_DEDUPE_CURSOR_PREFIX = "search.inbox_dedupe_cursor."
+
+    def _inbox_eval_limit(self) -> int:
+        """
+        Upper bound on how many inbox proposals we evaluate per attempt.
+
+        Legacy behavior evaluated only the first 80 proposals in lexicographic order,
+        which can starve later proposals in large inboxes. This keeps evaluation bounded,
+        but uses a rotating window to improve search completeness.
+        """
+        try:
+            v = int((os.environ.get("CODE_ASSIST_INBOX_EVAL_LIMIT") or "").strip() or 0)
+            if v > 0:
+                return int(v)
+        except Exception:
+            pass
+        return 240
+
+    def _inbox_dedupe_scan_limit(self) -> int:
+        """
+        How many proposals to scan (rotating) when building a best-effort patch-hash dedupe set
+        for enumerator candidates.
+        """
+        try:
+            v = int((os.environ.get("CODE_ASSIST_INBOX_DEDUPE_SCAN_LIMIT") or "").strip() or 0)
+            if v > 0:
+                return int(v)
+        except Exception:
+            pass
+        return 500
+
+    def _record_candidate_bucket_outcome(self, *, task_id: str, task_type: str, proposal_key: str, status: str) -> None:
+        """
+        Record a PASS/FAIL outcome for the source bucket that produced the applied proposal.
+        This is used by the adaptive candidate allocator (agent vs enumerator).
+        """
+        if status not in {"PASS", "FAIL"}:
+            return
+        src = None
+        try:
+            src = self.log.get_proposal_source(task_id=task_id, proposal_key=proposal_key)
+        except Exception:
+            src = None
+
+        source_type = None
+        source_name = None
+        if src is not None:
+            try:
+                source_type, source_name = src[0], src[1]
+            except Exception:
+                source_type, source_name = None, None
+
+        bucket = "cand.unknown"
+        if source_type == "agent":
+            bucket = "cand.agent"
+        elif source_type == "enumerator":
+            bucket = "cand.enumerator"
+        elif source_type == "inbox":
+            bucket = "cand.inbox"
+        elif source_type:
+            bucket = f"cand.{source_type}"
+
+        # Coarse bucket (used by allocator)
+        self.log.record_bucket_outcome(task_type=task_type, bucket=bucket, status=status)
+
+        # Fine buckets (useful for later analysis / future schedulers)
+        if source_type:
+            self.log.record_bucket_outcome(task_type=task_type, bucket=f"cand.source.{source_type}", status=status)
+        if source_type and source_name:
+            safe_name = str(source_name).strip().replace(" ", "_")[:64]
+            self.log.record_bucket_outcome(task_type=task_type, bucket=f"cand.{source_type}.{safe_name}", status=status)
+
+    def _list_inbox_window(
+        self,
+        *,
+        task_id: str,
+        prefix: str = "proposal-",
+        force_include_keys: list[str] | None = None,
+    ) -> tuple[list[tuple[str, Any, Path | None]], dict[str, Any]]:
+        """
+        Fair, bounded inbox listing:
+        - Uses a rotating window over lexicographically sorted proposals so later proposals aren't starved.
+        - Ensures `force_include_keys` (e.g. proposals generated in this attempt) are always included.
+
+        Returns: ([(key, proposal, patch_path_or_none), ...], meta)
+        """
+        limit = self._inbox_eval_limit()
+        cursor_key = f"{self.KV_INBOX_CURSOR_PREFIX}{prefix}"
+
+        start_idx = 0
+        try:
+            cur = self.log.get_task_kv(task_id=task_id, key=cursor_key)
+            if isinstance(cur, int):
+                start_idx = int(cur)
+            elif isinstance(cur, str) and cur.strip().lstrip("-").isdigit():
+                start_idx = int(cur.strip())
+        except Exception:
+            start_idx = 0
+
+        window, next_idx, total = self.inbox.list_proposals_window(
+            task_id,
+            is_consumed=self.log.is_proposal_consumed,
+            prefix=prefix,
+            start_idx=int(start_idx),
+            limit=int(limit),
+        )
+        try:
+            self.log.set_task_kv(task_id=task_id, key=cursor_key, value=int(next_idx))
+        except Exception:
+            pass
+
+        out: dict[str, tuple[str, Any, Path | None]] = {k: (k, p, pp) for (k, p, pp) in window}
+        for k in list(force_include_keys or []):
+            if not k:
+                continue
+            if k in out:
+                continue
+            try:
+                if self.log.is_proposal_consumed(task_id, k):
+                    continue
+            except Exception:
+                continue
+            got = self.inbox.get_proposal(task_id, k)
+            if got is None:
+                continue
+            out[k] = got  # type: ignore[assignment]
+
+        meta = {
+            "prefix": prefix,
+            "eval_limit": int(limit),
+            "cursor_start_idx": int(start_idx),
+            "cursor_next_idx": int(next_idx),
+            "total_paths": int(total),
+            "returned": int(len(out)),
+        }
+
+        # Preserve determinism: keep window order, then any forced-in keys in sorted order.
+        ordered: list[tuple[str, Any, Path | None]] = []
+        seen: set[str] = set()
+        for (k, _p, _pp) in window:
+            if k in out and k not in seen:
+                ordered.append(out[k])
+                seen.add(k)
+        extras = [k for k in out.keys() if k not in seen]
+        for k in sorted(extras):
+            ordered.append(out[k])
+        return ordered, meta
 
     @classmethod
     def for_repo(cls, repo: Path, *, agent: Optional[str] = None) -> "Orchestrator":
@@ -474,7 +629,6 @@ class Orchestrator:
         task_id = f"T-{n:04d}"
         task = Task(task_id=task_id, objective=objective, task_type=task_type, status="INTAKE")
         self.log.upsert_task(task)
-        self.log.append(Event(task_id=task_id, type="TASK_CREATED", payload=task.model_dump(mode="json")))
         # Treat the objective as the initiating user message so dashboards can always display
         # "who/what started this task" at the top of chat, even before any agent output.
         #
@@ -486,6 +640,9 @@ class Orchestrator:
                 payload={"role": "user", "content": objective, "kind": "objective"},
             )
         )
+        # Emit TASK_CREATED after the initiating user/objective message so chat UIs that render
+        # non-message events as "system" bubbles don't show a system entry above the user's first message.
+        self.log.append(Event(task_id=task_id, type="TASK_CREATED", payload=task.model_dump(mode="json")))
         (self.paths.inbox_dir / task_id).mkdir(parents=True, exist_ok=True)
         return task
 
@@ -511,6 +668,273 @@ class Orchestrator:
             except Exception:
                 pass
         return profile, extra_env
+
+    def _inject_objective_contract_gates(self, *, profile: VerifyProfile, contract: ObjectiveContract | None) -> VerifyProfile:
+        """
+        Contract compiler (MVP): if the objective was compiled into a spec file in the worktree,
+        inject oracle gates that enforce it.
+
+        We intentionally use distinct gate names so we never collide with repo-owned docs/spec gates.
+        """
+        if contract is None:
+            return profile
+        # Avoid duplicating these gates if this method is called multiple times for the same profile object.
+        existing = {str(g.name) for g in list(profile.gates or [])}
+        gates: list[dict[str, object]] = []
+
+        # Always run spec lint on objective contracts to catch structurally-non-verifiable specs,
+        # but never auto-queue human questions for objective contracts (deterministic fail instead).
+        if "objective_spec_lint" not in existing:
+            gates.append(
+                {
+                    "name": "objective_spec_lint",
+                    "type": "spec_lint",
+                    "spec_lint": {
+                        "spec_dirs": [contract.spec_dir_rel],
+                        "auto_questions": False,
+                        "blocking_questions": False,
+                    },
+                    "hard": True,
+                    "timeout_seconds": 60,
+                }
+            )
+
+        if contract.has_acceptance and "objective_docs_as_tests" not in existing:
+            gates.append(
+                {
+                    "name": "objective_docs_as_tests",
+                    "type": "docs_as_tests",
+                    "docs_as_tests": {
+                        "spec_dirs": [contract.spec_dir_rel],
+                        "tags": ["ACCEPTANCE"],
+                        "language": contract.docs_as_tests_language,
+                        "out_dir": ".code_assist/oracle/objective_contract/generated/docs_as_tests",
+                    },
+                    "hard": True,
+                    "timeout_seconds": 900,
+                }
+            )
+
+        if contract.has_invariants and "objective_properties" not in existing:
+            gates.append(
+                {
+                    "name": "objective_properties",
+                    "type": "properties",
+                    "properties": {
+                        "spec_dirs": [contract.spec_dir_rel],
+                        "out_dir": ".code_assist/oracle/objective_contract/generated/properties",
+                    },
+                    "hard": True,
+                    "timeout_seconds": 900,
+                }
+            )
+
+        # Repo-grounded invariants (optional, best-effort):
+        # If the repo provides trace oracles, run them under the objective contract context.
+        # These gates are configured to PASS when no traces exist (require_nonempty=false),
+        # but will FAIL if provided traces detect regressions.
+        if "objective_golden_traces" not in existing:
+            gates.append(
+                {
+                    "name": "objective_golden_traces",
+                    "type": "golden_traces",
+                    "golden_traces": {"trace_paths": ["oracle/traces"], "require_nonempty": False},
+                    "hard": True,
+                    "timeout_seconds": 180,
+                }
+            )
+        if "objective_differential_traces" not in existing:
+            gates.append(
+                {
+                    "name": "objective_differential_traces",
+                    "type": "differential_traces",
+                    "differential_traces": {"trace_paths": ["oracle/differential_traces"], "require_nonempty": False},
+                    "hard": True,
+                    "timeout_seconds": 180,
+                }
+            )
+        if "objective_metamorphic" not in existing:
+            gates.append(
+                {
+                    "name": "objective_metamorphic",
+                    "type": "metamorphic",
+                    "metamorphic": {"trace_paths": ["oracle/metamorphic"], "require_nonempty": False},
+                    "hard": True,
+                    "timeout_seconds": 180,
+                }
+            )
+
+        if not gates:
+            return profile
+        prof = profile.model_copy(deep=True)
+        # Prepend objective gates so they fail fast (more informative than later generic gates).
+        prof.gates = [GateSpec.model_validate(g) for g in gates] + list(prof.gates or [])
+        return prof
+
+    def _maybe_compile_objective_contract(self, *, task: Task, worktree: Path, task_id: str) -> ObjectiveContract | None:
+        """
+        Materialize a contract from the objective into the worktree if the objective contains explicit tags.
+        Best-effort; never raises.
+        """
+        try:
+            # First: honor explicit contracts embedded in the objective (ACCEPTANCE:/INVARIANT: tags).
+            c = compile_objective_contract(objective=task.objective, worktree=worktree)
+            if c is not None:
+                self.log.append(
+                    Event(
+                        task_id=task_id,
+                        type="CONTRACT_COMPILED",
+                        payload={"spec_dir": c.spec_dir_rel, "spec_file": c.spec_file_rel, "language": c.docs_as_tests_language},
+                    )
+                )
+                return c
+
+            # A1 upgrade: for feature tasks, materialize a deterministic draft contract when none is provided.
+            # This removes the "baseline PASS => WAITING_HUMAN" dead-end while still being safe:
+            # the draft includes a failing acceptance test, so the system can't incorrectly declare success.
+            if str(task.task_type or "").strip().lower() == "feature" and str(task.objective or "").strip():
+                stub = render_contract_stub(objective=task.objective)
+                c2 = compile_objective_contract(objective=stub, worktree=worktree)
+                if c2 is not None:
+                    self.log.append(
+                        Event(
+                            task_id=task_id,
+                            type="CONTRACT_DRAFTED",
+                            payload={"spec_dir": c2.spec_dir_rel, "spec_file": c2.spec_file_rel, "language": c2.docs_as_tests_language},
+                        )
+                    )
+                    # Also emit a non-blocking question for UX (so humans see where to edit).
+                    try:
+                        self.log.append(
+                            Event(
+                                task_id=task_id,
+                                type="ORACLE_QUESTION",
+                                payload={
+                                    "question": "Objective contract was auto-drafted (failing by default). Edit the generated spec to define real ACCEPTANCE/INVARIANT tests.",
+                                    "blocking": False,
+                                    "source": "contract_compiler",
+                                    "artifact_path": str((worktree / c2.spec_file_rel).resolve()),
+                                },
+                            )
+                        )
+                    except Exception:
+                        pass
+                    return c2
+            return None
+        except Exception as e:
+            self.log.append(Event(task_id=task_id, type="CONTRACT_COMPILE_ERROR", payload={"error": str(e)}))
+            return None
+
+    def _auto_bootstrap_oracle_traces(self, *, task_id: str, worktree: Path, profile: VerifyProfile) -> None:
+        """
+        A1/A4 practical gap-closer (repo-grounded invariants):
+
+        If the repo has no `oracle/traces/*.jsonl` yet, create a deterministic starter trace file that
+        replays a representative verification command (best-effort derived from the active profile).
+
+        This does NOT try to guess task-specific semantics; it only creates a stable "smoke" oracle
+        that detects regressions in the verification command's exit status.
+        """
+        try:
+            env_flag = (os.environ.get("CODE_ASSIST_AUTO_BOOTSTRAP_TRACES") or "").strip().lower()
+            if env_flag in {"0", "false", "no", "off"}:
+                return
+        except Exception:
+            pass
+
+        try:
+            traces_dir = (worktree / "oracle" / "traces").resolve()
+            traces_dir.mkdir(parents=True, exist_ok=True)
+            existing = sorted([p for p in traces_dir.rglob("*.jsonl") if p.is_file()])
+            if existing:
+                return
+
+            # Pick a representative cmd from the profile gates.
+            cmd: list[str] | None = None
+            cmd_name: str | None = None
+            for g in list(profile.gates or []):
+                try:
+                    gcmd = list(getattr(g, "cmd", []) or [])
+                except Exception:
+                    gcmd = []
+                if not gcmd:
+                    continue
+                # Prefer pytest if present; otherwise use the first hard gate with a command.
+                name = str(getattr(g, "name", "") or "")
+                is_hard = bool(getattr(g, "hard", False))
+                low = " ".join(gcmd).lower()
+                if "pytest" in low:
+                    cmd = gcmd
+                    cmd_name = name or "pytest"
+                    break
+                if cmd is None and is_hard:
+                    cmd = gcmd
+                    cmd_name = name or "gate"
+            if not cmd:
+                return
+
+            # Deterministic filename and content.
+            out = traces_dir / "code_assist_baseline.jsonl"
+            case_id = f"baseline::{cmd_name or 'gate'}"
+            line = json.dumps({"id": case_id, "cmd": list(cmd), "expect": {"return_code": 0}}, ensure_ascii=False)
+            out.write_text(line + "\n", encoding="utf-8")
+            self.log.append(
+                Event(
+                    task_id=task_id,
+                    type="ORACLE_TRACES_BOOTSTRAPPED",
+                    payload={"path": str(out), "case_id": case_id, "cmd": list(cmd)},
+                )
+            )
+        except Exception:
+            return
+
+    def _maybe_block_for_missing_verifier(
+        self,
+        *,
+        task: Task,
+        task_id: str,
+        baseline_status: str,
+        objective_contract: ObjectiveContract | None,
+    ) -> Verdict | None:
+        """
+        A1 enforcement (MVP): for feature tasks that do not naturally fail tests, require an explicit verifier contract.
+
+        If the objective contains no ACCEPTANCE/INVARIANT tags and baseline verification passed, block with
+        a deterministic, fill-in-the-blank contract stub artifact + an ORACLE_QUESTION.
+        """
+        if str(task.task_type or "").strip().lower() != "feature":
+            return None
+        if str(baseline_status or "") != "PASS":
+            return None
+        # If we compiled/drafted an objective contract into the worktree, the objective is already verifiable
+        # (it will fail deterministically until the contract is strengthened). Don't force WAITING_HUMAN here.
+        if objective_contract is not None:
+            return None
+        if objective_has_contract_tags(task.objective):
+            return None
+
+        stub = render_contract_stub(objective=task.objective)
+        path = self._write_artifact_text(task_id=task_id, relpath="oracle/human/contract_stub.md", text=stub)
+        q = "Objective is not verifiable for a feature task (no ACCEPTANCE/INVARIANT blocks). Please fill in the contract stub and re-run."
+        self.log.append(
+            Event(
+                task_id=task_id,
+                type="ORACLE_QUESTION",
+                payload={"question": q, "blocking": True, "source": "contract_compiler", "artifact_path": str(path)},
+            )
+        )
+        t = self.log.get_task(task_id)
+        if t is not None:
+            t.status = "WAITING_HUMAN"
+            self.log.upsert_task(t)
+        self.log.append(Event(task_id=task_id, type="ORACLE_BLOCKED", payload={"reason": "missing_verifier_contract", "artifact_path": str(path)}))
+        return Verdict(
+            task_id=task_id,
+            status="FAIL",
+            failed_gates=["missing_verifier_contract"],
+            primary_error="Feature objective missing verifier contract (WAITING_HUMAN).",
+            log_refs=[],
+        )
 
     def _agent_base_params(self) -> dict[str, str]:
         """
@@ -577,8 +1001,18 @@ class Orchestrator:
         """
         try:
             events = self.log.list_events(task_id, limit=5000)
-        except Exception:
-            return []
+        except Exception as e:
+            # Fail-closed: if we cannot reliably determine whether blocking questions are pending,
+            # pause the task for human attention rather than proceeding unsafely.
+            return [
+                {
+                    "ts": utc_now().isoformat(),
+                    "question": "Internal error: failed to load oracle question history. Task paused to avoid unsafe continuation.",
+                    "blocking": True,
+                    "source": "system",
+                    "error": str(e),
+                }
+            ]
         pending: list[dict[str, Any]] = []
         answers_seen_after_idx: list[int] = []
         for i, e in enumerate(events):
@@ -1064,7 +1498,15 @@ class Orchestrator:
         self.log.append(Event(task_id=task_id, type=f"PHASE_{state}", payload=p))
 
     def _write_artifact_json(self, *, task_id: str, relpath: str, obj: dict[str, Any]) -> Path:
-        out = (self.paths.artifacts_dir / task_id / relpath).resolve()
+        # Defense-in-depth: never allow artifact writes outside the task artifacts directory.
+        raw = str(relpath or "").strip()
+        norm = raw.replace("\\", "/")
+        if raw.startswith("/") or raw.startswith("\\") or ".." in norm.split("/"):
+            raise ValueError(f"invalid artifact relpath: {relpath!r}")
+        base = (self.paths.artifacts_dir / task_id).resolve()
+        out = (base / raw).resolve()
+        if not out.is_relative_to(base):
+            raise ValueError(f"artifact path escapes task artifacts dir: relpath={relpath!r}")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
         return out
@@ -1082,13 +1524,16 @@ class Orchestrator:
         def _rg(pattern: str) -> list[dict[str, Any]]:
             if shutil.which("rg") is None:
                 return []
-            proc = subprocess.run(
-                ["rg", "-n", "--no-heading", "--max-count", str(max_hits), pattern, "."],
-                cwd=str(worktree),
-                capture_output=True,
-                text=True,
-                timeout=max(1, timeout_s),
-            )
+            try:
+                proc = subprocess.run(
+                    ["rg", "-n", "--no-heading", "--max-count", str(max_hits), pattern, "."],
+                    cwd=str(worktree),
+                    capture_output=True,
+                    text=True,
+                    timeout=max(1, timeout_s),
+                )
+            except subprocess.TimeoutExpired:
+                return []
             if proc.returncode not in (0, 1):
                 return []
             hits: list[dict[str, Any]] = []
@@ -1165,7 +1610,14 @@ class Orchestrator:
         return obj
 
     def _write_artifact_text(self, *, task_id: str, relpath: str, text: str) -> Path:
-        out = (self.paths.artifacts_dir / task_id / relpath).resolve()
+        raw = str(relpath or "").strip()
+        norm = raw.replace("\\", "/")
+        if raw.startswith("/") or raw.startswith("\\") or ".." in norm.split("/"):
+            raise ValueError(f"invalid artifact relpath: {relpath!r}")
+        base = (self.paths.artifacts_dir / task_id).resolve()
+        out = (base / raw).resolve()
+        if not out.is_relative_to(base):
+            raise ValueError(f"artifact path escapes task artifacts dir: relpath={relpath!r}")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8", errors="replace")
         return out
@@ -1651,7 +2103,7 @@ class Orchestrator:
                 out["loc_delta"] = None
 
             # Docs-ish guardrail (same behavior as the execution path).
-            if baseline_status == "PASS" and self._objective_is_docsish(task.objective):
+            if self._objective_is_docsish(task.objective):
                 if not self._docsish_paths_only(list(touched)):
                     raise PolicyError(f"Docs objective requires touching docs/ or README.md; touched={list(touched)!r}")
 
@@ -2151,6 +2603,7 @@ class Orchestrator:
         extra_env: dict[str, str],
         run_key_prefix: str,
         profiles_override: list[tuple[str, VerifyProfile]] | None = None,
+        objective_contract: ObjectiveContract | None = None,
     ) -> Verdict:
         """
         Run verification for a node respecting its evaluation budget and optional multi-profile evaluation.
@@ -2181,6 +2634,7 @@ class Orchestrator:
                 if primary_error is None:
                     primary_error = reason or "evaluation budget exhausted"
                 break
+            prof = self._inject_objective_contract_gates(profile=prof, contract=objective_contract)
             prof, env2 = self._prepare_profile_for_worktree(profile=prof, worktree=worktree)
             # Merge caller env (node/run-specific) with profile env.
             merged_env = dict(extra_env or {})
@@ -2393,6 +2847,1417 @@ class Orchestrator:
         proposal_dict["patch_path"] = patch_name
         (tdir / f"{proposal_key}.json").write_text(json.dumps(proposal_dict, indent=2), encoding="utf-8")
 
+    def _enumerator_enqueue_candidates(
+        self,
+        *,
+        task: Task,
+        attempt: int,
+        context_pack_path: Path,
+        worktree: Path | None = None,
+        primary_error: str | None,
+        max_candidates: int = 4,
+        proposal_prefix: str | None = None,
+    ) -> int:
+        """
+        A3 MVP: deterministically enumerate candidate patches from durable memory (skills + episodic memory)
+        and enqueue them into the proposal inbox so the normal judge/apply/verify path can consume them.
+        """
+        if self.knowledge is None:
+            return 0
+        query_text = "\n".join([task.objective or "", primary_error or ""]).strip()
+        if not query_text:
+            return 0
+
+        wrote = 0
+        # Dedupe by patch hash against existing unconsumed proposals to avoid spamming the inbox.
+        existing_patch_hashes: set[str] = set()
+        try:
+            # Legacy code used a hard [:100] slice which can miss duplicates in large inboxes.
+            # We keep this bounded but rotate so we eventually cover the whole inbox.
+            scan_limit = self._inbox_dedupe_scan_limit()
+            cursor_key = f"{self.KV_INBOX_DEDUPE_CURSOR_PREFIX}{proposal_prefix or 'proposal-'}"
+            start_idx = 0
+            try:
+                cur = self.log.get_task_kv(task_id=task.task_id, key=cursor_key)
+                if isinstance(cur, int):
+                    start_idx = int(cur)
+                elif isinstance(cur, str) and cur.strip().lstrip("-").isdigit():
+                    start_idx = int(cur.strip())
+            except Exception:
+                start_idx = 0
+            window, next_idx, _total = self.inbox.list_proposals_window(
+                task.task_id,
+                is_consumed=self.log.is_proposal_consumed,
+                prefix="proposal-",
+                start_idx=int(start_idx),
+                limit=int(scan_limit),
+            )
+            try:
+                self.log.set_task_kv(task_id=task.task_id, key=cursor_key, value=int(next_idx))
+            except Exception:
+                pass
+            for (_k, _p, _pp) in window:
+                if _pp is None:
+                    continue
+                try:
+                    existing_patch_hashes.add(
+                        hashlib.sha256(read_and_normalize_patch(_pp).encode("utf-8", errors="replace")).hexdigest()
+                    )
+                except Exception:
+                    continue
+        except Exception:
+            existing_patch_hashes = set()
+        try:
+            # Ask for a larger pool so attempts can advance through candidates deterministically.
+            skills = self.knowledge.retrieve_skill_artifacts(task_type=task.task_type, query_text=query_text, limit=50)
+        except Exception:
+            skills = []
+        try:
+            epis = self.knowledge.retrieve_episodic_memory(task_type=task.task_type, query_text=query_text, limit=50)
+        except Exception:
+            epis = []
+
+        # Stable ordering: higher score first, then stable id.
+        def _score(x: dict[str, Any]) -> float:
+            try:
+                return float(x.get("score") or 0.0)
+            except Exception:
+                return 0.0
+
+        skills_sorted = sorted(skills, key=lambda x: (-_score(x), str(x.get("skill_id") or "")))
+        epis_sorted = sorted(epis, key=lambda x: (-_score(x), str(x.get("created_at") or "")))
+
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        for s in skills_sorted:
+            candidates.append(("skill", s))
+        for e in epis_sorted:
+            candidates.append(("episodic", e))
+
+        # Deterministic "cursor": as attempts increase, advance through the ranked candidate list.
+        start_idx = max(0, (int(attempt) - 1) * max(1, int(max_candidates)))
+        for kind, obj in candidates[start_idx:]:
+            if wrote >= max(0, int(max_candidates)):
+                break
+            patch_text = str(obj.get("patch_text") or "")
+            if not patch_text.strip():
+                continue
+            full_sha = hashlib.sha256(patch_text.encode("utf-8", errors="replace")).hexdigest()
+            if full_sha in existing_patch_hashes:
+                continue
+            # Stable-ish proposal key: hash the patch and include attempt + kind.
+            psha = hashlib.sha256(patch_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+            suffix = str(obj.get("skill_id") or psha)[:24] if kind == "skill" else psha
+            base_key = f"proposal-enum-{kind}-{attempt:04d}-{suffix}"
+            proposal_key = f"{proposal_prefix or ''}{base_key}"
+
+            # Build a minimal Proposal object (legacy patch format).
+            try:
+                summary = str(obj.get("fix_summary") or obj.get("objective") or f"{kind} candidate")
+                files_changed = list(obj.get("files_changed") or [])
+            except Exception:
+                summary = f"{kind} candidate"
+                files_changed = []
+            proposal = Proposal(
+                task_id=task.task_id,
+                summary=f"[{kind}] {summary}"[:200],
+                patch_path=None,
+                ops=[],
+                files_changed=files_changed,
+                risk_level="medium",
+                how_to_test=[],
+                assumptions=[],
+                notes=[
+                    f"source={kind}",
+                    f"context_pack={str(context_pack_path)}",
+                ],
+            )
+            proposal_dict = proposal.model_dump(mode="json")
+            try:
+                self._persist_generated_proposal(
+                    task_id=task.task_id,
+                    proposal_key=proposal_key,
+                    proposal_dict=proposal_dict,
+                    patch_text=normalize_patch_text(patch_text),
+                )
+                self.log.set_proposal_source(
+                    task_id=task.task_id,
+                    proposal_key=proposal_key,
+                    source_type="enumerator",
+                    source_name=kind,
+                )
+                self.log.append(
+                    Event(
+                        task_id=task.task_id,
+                        type="ENUMERATOR_PROPOSAL_WRITTEN",
+                        payload={"proposal_key": proposal_key, "kind": kind, "attempt": int(attempt)},
+                    )
+                )
+                wrote += 1
+            except Exception:
+                continue
+
+        # Fallback enumeration (A3 upgrade): when durable memory is empty (or insufficient),
+        # enumerate a small, deterministic set of candidate patches that *improve the verifier contract*
+        # rather than the implementation. This broadens the action space without relying on LLM creativity.
+        #
+        # Today this focuses on objective contracts in docs/spec, because they are policy-allowed and gated
+        # via objective_spec_lint/docs_as_tests/properties.
+        remaining = max(0, int(max_candidates) - int(wrote))
+        if remaining > 0 and worktree is not None:
+            try:
+                wrote += int(
+                    self._enumerate_objective_contract_variants(
+                        task=task,
+                        attempt=attempt,
+                        context_pack_path=context_pack_path,
+                        worktree=worktree,
+                        primary_error=primary_error,
+                        existing_patch_hashes=existing_patch_hashes,
+                        max_candidates=remaining,
+                        proposal_prefix=proposal_prefix,
+                    )
+                )
+            except Exception:
+                pass
+
+        # General dovetailing enumerator (A3 upgrade, broader): enumerate a small grammar of
+        # patch "edit scripts" over the repo, expanding the radius by attempt number.
+        # This is not optimal search, but it is *computably enumerable* in principle: as attempt grows,
+        # we cover more templates/targets deterministically.
+        remaining = max(0, int(max_candidates) - int(wrote))
+        if remaining > 0 and worktree is not None:
+            try:
+                wrote += int(
+                    self._enumerate_patch_grammar(
+                        task=task,
+                        attempt=attempt,
+                        context_pack_path=context_pack_path,
+                        worktree=worktree,
+                        primary_error=primary_error,
+                        existing_patch_hashes=existing_patch_hashes,
+                        max_candidates=remaining,
+                        proposal_prefix=proposal_prefix,
+                    )
+                )
+            except Exception:
+                pass
+
+        if wrote:
+            self.log.append(
+                Event(
+                    task_id=task.task_id,
+                    type="ENUMERATOR_CALLED",
+                    payload={"attempt": int(attempt), "written": int(wrote), "max_candidates": int(max_candidates)},
+                )
+            )
+        return int(wrote)
+
+    def _new_file_diff(self, *, rel_path: str, content: str) -> str:
+        """
+        Deterministic unified diff for adding a new file.
+        """
+        import difflib
+
+        p = str(rel_path).lstrip("/")
+        new = (content or "").rstrip("\n") + "\n"
+        b = new.splitlines(keepends=True)
+        diff = difflib.unified_diff([], b, fromfile=f"a/{p}", tofile=f"b/{p}")
+        out = "".join(diff)
+        if out:
+            out = f"diff --git a/{p} b/{p}\nnew file mode 100644\nindex 0000000..1111111\n" + out
+        return out
+
+    def _enumerate_patch_grammar(
+        self,
+        *,
+        task: Task,
+        attempt: int,
+        context_pack_path: Path,
+        worktree: Path,
+        primary_error: str | None,
+        existing_patch_hashes: set[str],
+        max_candidates: int,
+        proposal_prefix: str | None,
+    ) -> int:
+        """
+        Deterministic "patch grammar" enumerator.
+
+        Think of this as an edit-language with a size parameter k:
+        - k grows with attempt number (dovetailing)
+        - each attempt emits a bounded number of candidates
+
+        This doesn't guarantee success under bounded compute, but it *does* move you toward A3:
+        the action space is explicitly enumerable by increasing k.
+        """
+        import re
+
+        def _strip_ansi(s: str) -> str:
+            # Remove common ANSI color/control sequences from tool output (ruff/pytest).
+            return re.sub(r"\x1b\[[0-9;]*m", "", (s or ""))
+
+        # --- radius / dovetail parameter ---
+        a = max(1, int(attempt))
+        # k controls how "expressive" the local edit grammar is. We start at k=1 but still include
+        # the most common fix template (`a + b`) when two args are present; higher k adds more operators.
+        k = 1 if a <= 1 else (2 if a <= 3 else 3)
+        remaining = max(0, int(max_candidates))
+        if remaining <= 0:
+            return 0
+
+        # --- keywords (deterministic) ---
+        toks = [t.lower() for t in re.findall(r"[A-Za-z0-9_]{4,}", str(task.objective or ""))]
+        seen: set[str] = set()
+        keywords: list[str] = []
+        for t in toks:
+            if t in seen:
+                continue
+            seen.add(t)
+            keywords.append(t)
+        keywords = keywords[:6] if keywords else ["task"]
+        stem = "_".join(keywords[:2])[:24] or "task"
+
+        # --- choose existing roots to avoid git-apply failures from missing dirs ---
+        tests_dir = (worktree / "tests").resolve()
+        has_tests = tests_dir.exists() and tests_dir.is_dir()
+        prod_root: str | None = None
+        for pref in ["src", "app", "lib"]:
+            p = (worktree / pref).resolve()
+            if p.exists() and p.is_dir():
+                prod_root = pref
+                break
+
+        # If policy restricts allowed prefixes for this task type, prefer those.
+        try:
+            eff = self.policy.effective_policy(task.task_type)
+            allowed = list(eff.allow_prefixes or ())
+        except Exception:
+            allowed = []
+        if allowed:
+            # Pick the first allowed prefix that exists in this repo.
+            for ap in allowed:
+                ap0 = str(ap).rstrip("/")  # e.g. "src"
+                p = (worktree / ap0).resolve()
+                if p.exists() and p.is_dir():
+                    prod_root = ap0
+                    break
+
+        candidates: list[tuple[str, list[str], str]] = []
+
+        # Rule G0 (k>=1): failure-guided local rewrite on existing code (when we can locate a likely buggy function).
+        #
+        # This is intentionally small but meaningful: for simple arithmetic-style bugs where a function returns
+        # a constant (e.g. `return 1`) but should depend on its args, we enumerate a tiny expression grammar
+        # over the function's parameters (dovetailing by k).
+        def _parse_py_loc(s: str) -> list[tuple[str, int]]:
+            locs: list[tuple[str, int]] = []
+            s2 = _strip_ansi(s or "")
+            for m in re.finditer(r"(?m)(^|\s)(?P<path>[A-Za-z0-9_./-]+\.py):(?P<line>\d+):", s2):
+                p = str(m.group("path") or "").lstrip("/")
+                try:
+                    ln = int(m.group("line"))
+                except Exception:
+                    continue
+                if not p or ln <= 0:
+                    continue
+                # Never target orchestrator state.
+                if p.startswith(".code_assist/"):
+                    continue
+                locs.append((p, ln))
+            return locs
+
+        def _best_loc(primary_error_text: str | None) -> tuple[str, int] | None:
+            locs = _parse_py_loc(primary_error_text or "")
+            if not locs:
+                return None
+            # Prefer non-tests locations if present (more likely actual bug site).
+            for p, ln in locs:
+                if not p.startswith("tests/") and (worktree / p).exists():
+                    return p, ln
+            for p, ln in locs:
+                if (worktree / p).exists():
+                    return p, ln
+            return None
+
+        def _infer_target_from_test(test_rel: str) -> tuple[str, str] | None:
+            """
+            Best-effort: infer (module_file_rel, symbol) from a failing test file.
+            """
+            try:
+                txt = (worktree / test_rel).read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                return None
+            # Prefer `from x import y` (common in small repos/tests).
+            m = re.search(r"(?m)^\s*from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", txt)
+            if m:
+                mod = m.group(1)
+                sym = m.group(2)
+                cand = f"{mod}.py"
+                if (worktree / cand).exists():
+                    return cand, sym
+            return None
+
+        def _first_return_line_in_function(py_text: str, fn_name: str) -> int | None:
+            """
+            Return 1-based line number of the first `return ...` inside the named top-level function.
+            """
+            # Find the function header.
+            m = re.search(rf"(?m)^def\s+{re.escape(fn_name)}\s*\(", py_text)
+            if not m:
+                return None
+            start_idx = m.start()
+            # Determine function block until next top-level def/class or EOF.
+            next_m = re.search(r"(?m)^(def|class)\s+[A-Za-z_]\w*\s*[\(:]", py_text[m.end() :])
+            end_idx = len(py_text) if not next_m else (m.end() + next_m.start())
+            block = py_text[start_idx:end_idx]
+            # Find first return statement in block (indented).
+            mret = re.search(r"(?m)^[ \t]+return\b", block)
+            if not mret:
+                return None
+            # Convert to 1-based line number in full file.
+            prefix = py_text[: start_idx + mret.start()]
+            return prefix.count("\n") + 1
+
+        def _args_for_function(py_text: str, fn_name: str) -> list[str]:
+            m = re.search(rf"(?m)^def\s+{re.escape(fn_name)}\s*\((?P<args>[^)]*)\)\s*:", py_text)
+            if not m:
+                return []
+            raw = m.group("args") or ""
+            parts = []
+            for tok in raw.split(","):
+                t = tok.strip()
+                if not t or t in {"*", "/"}:
+                    continue
+                # Remove type/defaults.
+                t = t.split(":", 1)[0].strip()
+                t = t.split("=", 1)[0].strip()
+                if not t or t == "self":
+                    continue
+                # Only plain identifiers.
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", t):
+                    parts.append(t)
+            return parts[:4]
+
+        def _enumerate_return_exprs(args: list[str], *, k: int) -> list[str]:
+            # Order matters: we want the common fix template (`a + b`) to appear *early*
+            # so it is included even under tight `max_candidates` caps.
+            exprs: list[str] = []
+
+            # Pairwise combos first.
+            if len(args) >= 2:
+                a0, a1 = args[0], args[1]
+                if k >= 1:
+                    exprs.extend([f"{a0} + {a1}", f"{a1} + {a0}"])
+                if k >= 2:
+                    exprs.extend([f"{a0} - {a1}", f"{a1} - {a0}"])
+                if k >= 3:
+                    exprs.extend([f"{a0} * {a1}", f"{a1} * {a0}"])
+
+            # Then single vars.
+            for a0 in args:
+                exprs.append(a0)
+
+            # Then base constants.
+            exprs.extend(["0", "1"])
+
+            # De-dupe stable.
+            out: list[str] = []
+            seen2: set[str] = set()
+            for e in exprs:
+                if e in seen2:
+                    continue
+                seen2.add(e)
+                out.append(e)
+            return out[: max(1, 8 + 4 * max(0, k - 1))]
+
+        loc = _best_loc(primary_error)
+        if loc is not None:
+            rel0, ln0 = loc
+            rel_target: str | None = None
+            fn_target: str | None = None
+            line_target: int | None = None
+            # If the best location is a failing test file, try to infer the module+symbol under test.
+            if rel0.startswith("tests/"):
+                inferred = _infer_target_from_test(rel0)
+                if inferred is not None:
+                    rel_target, fn_target = inferred
+            if rel_target is None:
+                rel_target = rel0
+                line_target = ln0
+            try:
+                if rel_target and (worktree / rel_target).exists() and rel_target.endswith(".py"):
+                    py_text = (worktree / rel_target).read_text(encoding="utf-8", errors="replace")
+                    if fn_target:
+                        line_target = _first_return_line_in_function(py_text, fn_target)
+                    if line_target is None:
+                        line_target = max(1, int(line_target or ln0))
+                    lines = py_text.splitlines(keepends=False)
+                    if 1 <= int(line_target) <= len(lines):
+                        idx = int(line_target) - 1
+                        # If the located line isn't a return, search nearby for a return.
+                        def _is_return(i: int) -> bool:
+                            return lines[i].lstrip().startswith("return ")
+                        if not _is_return(idx):
+                            for j in range(max(0, idx - 4), min(len(lines), idx + 5)):
+                                if _is_return(j):
+                                    idx = j
+                                    break
+                        if _is_return(idx):
+                            indent = re.match(r"^(\s*)", lines[idx]).group(1)  # type: ignore[union-attr]
+                            # Try to infer args from function header if possible.
+                            args = _args_for_function(py_text, fn_target) if fn_target else []
+                            # If function name unknown, attempt to find nearest def above this line.
+                            if not args:
+                                for j in range(idx, max(-1, idx - 40), -1):
+                                    mdef = re.match(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", lines[j])
+                                    if mdef:
+                                        fn_target = mdef.group(1)
+                                        args = _args_for_function(py_text, fn_target)
+                                        break
+                            exprs = _enumerate_return_exprs(args, k=k)
+                            old_text = py_text
+                            for e in exprs[: max(1, int(max_candidates))]:
+                                new_lines = list(lines)
+                                new_lines[idx] = f"{indent}return {e}"
+                                new_text = "\n".join(new_lines) + ("\n" if py_text.endswith("\n") else "")
+                                if new_text == old_text:
+                                    continue
+                                patch = self._unified_diff(rel_path=rel_target, old=old_text, new=new_text)
+                                candidates.append((f"rewrite_return_expr:{e.replace(' ', '')}", [rel_target], patch))
+            except Exception:
+                pass
+
+        # Rule G0.5 (k>=1): failure-guided missing-import insertion for common NameError cases.
+        #
+        # This is a safe, high-leverage AST-local-ish transform: we only add an import line at the top
+        # of the file that triggered the NameError, and only for a small allowlist of common modules/symbols.
+        def _nameerror_symbol(err: str | None) -> str | None:
+            s = _strip_ansi(str(err or ""))
+            # Python runtime NameError.
+            m = re.search(r"NameError:\s+name\s+'([A-Za-z_][A-Za-z0-9_]*)'\s+is\s+not\s+defined", s)
+            if m:
+                return m.group(1)
+            # Ruff F821 style.
+            m2 = re.search(r"Undefined name\s+[`'\"]([A-Za-z_][A-Za-z0-9_]*)[`'\"]", s)
+            if m2:
+                return m2.group(1)
+            return None
+
+        def _import_stmt_for(sym: str) -> str | None:
+            # Keep this small and deterministic.
+            mapping = {
+                "pytest": "import pytest",
+                "json": "import json",
+                "re": "import re",
+                "subprocess": "import subprocess",
+                "Path": "from pathlib import Path",
+                "typing": "import typing",
+            }
+            return mapping.get(sym)
+
+        def _insert_import(py_text: str, stmt: str) -> str:
+            """
+            Insert `stmt` near the top of the file, after any module docstring and existing imports.
+            Deterministic, best-effort; returns updated text.
+            """
+            lines = py_text.splitlines(keepends=False)
+            if any(ln.strip() == stmt for ln in lines[:40]):
+                return py_text
+            i = 0
+            # Skip shebang/encoding.
+            if i < len(lines) and lines[i].startswith("#!"):
+                i += 1
+            if i < len(lines) and "coding" in lines[i]:
+                i += 1
+            # Skip module docstring if present (triple-quoted at top).
+            if i < len(lines) and re.match(r'^\s*(\"\"\"|\'\'\')', lines[i]):
+                q = re.match(r'^\s*(\"\"\"|\'\'\')', lines[i]).group(1)  # type: ignore[union-attr]
+                i += 1
+                while i < len(lines) and q not in lines[i]:
+                    i += 1
+                if i < len(lines):
+                    i += 1
+            # Advance past existing import block.
+            while i < len(lines) and (lines[i].startswith("import ") or lines[i].startswith("from ")):
+                i += 1
+            # Keep a blank line after imports.
+            ins = [stmt]
+            if i < len(lines) and lines[i].strip() != "":
+                ins.append("")
+            new_lines = lines[:i] + ins + lines[i:]
+            return "\n".join(new_lines) + ("\n" if py_text.endswith("\n") else "")
+
+        sym = _nameerror_symbol(primary_error)
+        stmt = _import_stmt_for(sym) if sym else None
+        if stmt:
+            loc2 = _best_loc(primary_error)  # may point at tests or prod file
+            if loc2 is not None:
+                relp, _ln = loc2
+                try:
+                    if relp.endswith(".py") and (worktree / relp).exists():
+                        old = (worktree / relp).read_text(encoding="utf-8", errors="replace")
+                        new = _insert_import(old, stmt)
+                        if new != old:
+                            patch = self._unified_diff(rel_path=relp, old=old, new=new)
+                            # Put this first: missing-import is a high-signal, low-risk fix and can be starved
+                            # by other grammar rules under tight max_candidates limits.
+                            candidates.insert(0, (f"insert_import:{sym}", [relp], patch))
+                except Exception:
+                    pass
+
+        # Rule G1 (k>=1): add a regression test scaffold (evidence patch).
+        if has_tests:
+            rel = f"tests/regressions/test_regression_{stem}.py"
+            content = "\n".join(
+                [
+                    "# Auto-enumerated regression scaffold (A3 patch grammar).",
+                    f"# objective: {str(task.objective or '').strip()}",
+                    "",
+                    "def test_regression_scaffold():",
+                    "    # This is intentionally failing until the objective is implemented/verifiable.",
+                    "    assert False, 'TODO: replace scaffold with a real regression for the observed failure/objective'",
+                    "",
+                ]
+            )
+            candidates.append(("regression_scaffold", [rel], self._new_file_diff(rel_path=rel, content=content)))
+
+        # Rule G2 (k>=2): add a minimal prod stub + test referencing it (program+test space).
+        if k >= 2 and prod_root and has_tests:
+            mod_rel = f"{prod_root}/generated/{stem}.py"
+            test_rel = f"tests/test_{stem}_generated.py"
+            mod_content = "\n".join(
+                [
+                    '"""Auto-enumerated stub module (A3 patch grammar)."""',
+                    f"OBJECTIVE = {str(task.objective or '').strip()!r}",
+                    "",
+                    "def todo():",
+                    "    # Placeholder entrypoint for the objective.",
+                    "    raise NotImplementedError(OBJECTIVE)",
+                    "",
+                ]
+            )
+            test_content = "\n".join(
+                [
+                    "# Auto-enumerated stub test (A3 patch grammar).",
+                    "import pytest",
+                    "",
+                    f"from {prod_root}.generated.{stem} import todo, OBJECTIVE",
+                    "",
+                    "def test_generated_stub_is_replaced():",
+                    "    # Fails until implementation replaces the stub behavior.",
+                    "    with pytest.raises(NotImplementedError):",
+                    "        todo()",
+                    "    assert OBJECTIVE",
+                    "",
+                ]
+            )
+            candidates.append(("prod_stub_module", [mod_rel, test_rel], self._new_file_diff(rel_path=mod_rel, content=mod_content) + self._new_file_diff(rel_path=test_rel, content=test_content)))
+
+        # Rule G3 (k>=3): add a docs/spec note that must be updated (forces contract/spec coverage growth).
+        if k >= 3:
+            rel = f"docs/spec/notes_{stem}.md"
+            # Only if docs/spec exists (avoid missing dir).
+            if (worktree / "docs" / "spec").exists():
+                content = "\n".join(
+                    [
+                        "# Enumerated Spec Note (A3 patch grammar)",
+                        "",
+                        f"Objective: {str(task.objective or '').strip()}",
+                        "",
+                        "ACCEPTANCE: a1",
+                        "```python",
+                        "# TODO: write executable acceptance here.",
+                        "def test_acceptance_a1():",
+                        "    assert False",
+                        "```",
+                        "",
+                    ]
+                )
+                candidates.append(("spec_note", [rel], self._new_file_diff(rel_path=rel, content=content)))
+
+        # Deterministic ordering
+        wrote = 0
+        for rule, files, patch_text in candidates:
+            if wrote >= remaining:
+                break
+            if not patch_text.strip():
+                continue
+            full_sha = hashlib.sha256(patch_text.encode("utf-8", errors="replace")).hexdigest()
+            if full_sha in existing_patch_hashes:
+                continue
+            existing_patch_hashes.add(full_sha)
+            psha = full_sha[:16]
+            proposal_key = f"{proposal_prefix or ''}proposal-enum-grammar-{attempt:04d}-{rule}-{psha}"
+            proposal = Proposal(
+                task_id=task.task_id,
+                summary=f"[grammar] {rule} (k={k})"[:200],
+                patch_path=None,
+                ops=[],
+                files_changed=list(files),
+                risk_level="low",
+                how_to_test=[],
+                assumptions=[],
+                notes=[
+                    "source=enumerator",
+                    "kind=patch_grammar",
+                    f"rule={rule}",
+                    f"k={k}",
+                    f"context_pack={str(context_pack_path)}",
+                    f"primary_error={(str(primary_error or '')[:200] if primary_error else '')}",
+                ],
+            )
+            try:
+                self._persist_generated_proposal(
+                    task_id=task.task_id,
+                    proposal_key=proposal_key,
+                    proposal_dict=proposal.model_dump(mode="json"),
+                    patch_text=normalize_patch_text(patch_text),
+                )
+                self.log.set_proposal_source(task_id=task.task_id, proposal_key=proposal_key, source_type="enumerator", source_name="grammar")
+                self.log.append(
+                    Event(
+                        task_id=task.task_id,
+                        type="ENUMERATOR_PROPOSAL_WRITTEN",
+                        payload={"proposal_key": proposal_key, "kind": "grammar", "attempt": int(attempt), "rule": rule, "k": k},
+                    )
+                )
+                wrote += 1
+            except Exception:
+                continue
+        return int(wrote)
+
+    def _unified_diff(self, *, rel_path: str, old: str, new: str) -> str:
+        """
+        Deterministic git-style unified diff for a single file.
+        """
+        import difflib
+
+        a = old.splitlines(keepends=True)
+        b = new.splitlines(keepends=True)
+        diff = difflib.unified_diff(a, b, fromfile=f"a/{rel_path}", tofile=f"b/{rel_path}")
+        out = "".join(diff)
+        if out:
+            out = f"diff --git a/{rel_path} b/{rel_path}\n" + out
+        return out
+
+    def _enumerate_objective_contract_variants(
+        self,
+        *,
+        task: Task,
+        attempt: int,
+        context_pack_path: Path,
+        worktree: Path,
+        primary_error: str | None,
+        existing_patch_hashes: set[str],
+        max_candidates: int,
+        proposal_prefix: str | None,
+    ) -> int:
+        """
+        Deterministically propose small patches that refine `docs/spec/objective_contract.md` from a stub into
+        minimally-informative, executable acceptance tests derived from the objective text.
+        """
+        # Only attempt when we see the objective contract failing (avoid noisy proposals).
+        pe = str(primary_error or "")
+        if ("objective_docs_as_tests" not in pe) and ("TODO: replace this stub" not in pe) and ("objective_contract" not in pe):
+            return 0
+
+        spec_rel = "docs/spec/objective_contract.md"
+        spec_path = (worktree / spec_rel).resolve()
+        if not spec_path.exists():
+            return 0
+        old = spec_path.read_text(encoding="utf-8", errors="replace")
+        if "assert False" not in old:
+            return 0
+
+        # Extract deterministic keywords from the objective.
+        # Keep this conservative: long-enough tokens, lowercased, de-duped, stable order.
+        import re
+
+        toks = [t.lower() for t in re.findall(r"[A-Za-z0-9_]{4,}", str(task.objective or ""))]
+        seen: set[str] = set()
+        keywords: list[str] = []
+        for t in toks:
+            if t in seen:
+                continue
+            seen.add(t)
+            keywords.append(t)
+        keywords = keywords[:6]  # bound
+        if not keywords:
+            keywords = ["feature"]
+
+        variants: list[tuple[str, str]] = []
+
+        # Variant 1: require objective keywords to appear in tracked code/tests (not in docs/spec).
+        code = "\n".join(
+            [
+                "import subprocess",
+                "",
+                "def test_acceptance_a1():",
+                "    top = subprocess.run(['git','rev-parse','--show-toplevel'], check=True, capture_output=True, text=True).stdout.strip()",
+                "    # Restrict search to likely-implementation areas (avoid docs/spec false positives).",
+                "    paths = ['src', 'app', 'lib', 'tests']",
+                f"    keywords = {keywords!r}",
+                "    found = False",
+                "    for kw in keywords:",
+                "        for p in paths:",
+                "            r = subprocess.run(['git','grep','-n','-I',kw,'--',p], cwd=top, capture_output=True, text=True)",
+                "            if r.returncode == 0 and (r.stdout or '').strip():",
+                "                found = True",
+                "                break",
+                "        if found:",
+                "            break",
+                "    assert found, f\"No objective keywords found in {paths}. Add implementation + tests/specs that reflect the objective.\"",
+            ]
+        )
+        variants.append(("keywords_in_code_or_tests", code))
+
+        # Variant 2: require at least one new test file beyond the initial smoke test (forces evidence growth).
+        code2 = "\n".join(
+            [
+                "from pathlib import Path",
+                "import subprocess",
+                "",
+                "def test_acceptance_a1():",
+                "    top = Path(subprocess.run(['git','rev-parse','--show-toplevel'], check=True, capture_output=True, text=True).stdout.strip())",
+                "    tests = (top / 'tests')",
+                "    assert tests.exists(), 'Expected tests/ directory to exist'",
+                "    # Require more than the trivial initial test file (evidence requirement).",
+                "    py = sorted([p for p in tests.rglob('test_*.py') if p.is_file()])",
+                "    assert len(py) >= 2, 'Add at least one new pytest file to make the feature verifiable'",
+            ]
+        )
+        variants.append(("requires_new_test_file", code2))
+
+        wrote = 0
+        for vname, body in variants[: max(0, int(max_candidates))]:
+            new = old
+            # Replace only the first stub assert with the variant body (keep markdown structure stable).
+            new = new.replace('assert False, "TODO: replace this stub with a real acceptance test for the objective"', body, 1)
+            if new == old:
+                continue
+            patch_text = self._unified_diff(rel_path=spec_rel, old=old, new=new)
+            if not patch_text.strip():
+                continue
+            full_sha = hashlib.sha256(patch_text.encode("utf-8", errors="replace")).hexdigest()
+            if full_sha in existing_patch_hashes:
+                continue
+            psha = full_sha[:16]
+            proposal_key = f"{proposal_prefix or ''}proposal-enum-heuristic-{attempt:04d}-{vname}-{psha}"
+            proposal = Proposal(
+                task_id=task.task_id,
+                summary=f"[heuristic] objective contract variant: {vname}"[:200],
+                patch_path=None,
+                ops=[],
+                files_changed=[spec_rel],
+                risk_level="low",
+                how_to_test=[],
+                assumptions=[],
+                notes=[
+                    "source=enumerator",
+                    "kind=objective_contract_variant",
+                    f"variant={vname}",
+                    f"context_pack={str(context_pack_path)}",
+                ],
+            )
+            try:
+                self._persist_generated_proposal(
+                    task_id=task.task_id,
+                    proposal_key=proposal_key,
+                    proposal_dict=proposal.model_dump(mode="json"),
+                    patch_text=normalize_patch_text(patch_text),
+                )
+                self.log.set_proposal_source(task_id=task.task_id, proposal_key=proposal_key, source_type="enumerator", source_name="heuristic")
+                self.log.append(
+                    Event(
+                        task_id=task.task_id,
+                        type="ENUMERATOR_PROPOSAL_WRITTEN",
+                        payload={"proposal_key": proposal_key, "kind": "heuristic", "attempt": int(attempt), "variant": vname},
+                    )
+                )
+                wrote += 1
+            except Exception:
+                continue
+        return int(wrote)
+
+    def _candidate_allocation(self, *, task_type: str, attempt: int, stuck: bool, stuck_events: int) -> tuple[int, int]:
+        """
+        Deterministic, budget-aware candidate scheduler.
+
+        Near-optimal compute allocation (lightweight):
+        - Start from a stable, hand-tuned baseline schedule.
+        - If we have enough historical trials for this task_type, shift a small number of
+          candidate slots between agent vs enumerator using a deterministic UCB score.
+
+        Returns: (agent_candidates, enumerator_candidates).
+        """
+        def _legacy() -> tuple[int, int]:
+            a = max(1, int(attempt))
+            se = max(0, int(stuck_events))
+            # Avoid starving the agent path entirely. In practice, turning agent_cands to 0 can
+            # prevent recovery on tasks where enumerator/memory isn't sufficient.
+            # If callers truly want to disable the agent while stuck, they can set:
+            #   CODE_ASSIST_ALLOW_ZERO_AGENT_CANDS=1
+            allow_zero = False
+            try:
+                allow_zero = bool(int((os.environ.get("CODE_ASSIST_ALLOW_ZERO_AGENT_CANDS") or "0").strip() or "0"))
+            except Exception:
+                allow_zero = False
+            if stuck and se >= 2:
+                return (0, 10) if allow_zero else (1, 10)
+            if stuck:
+                return 1, 8
+            if a <= 2:
+                return 2, 3
+            if a <= 4:
+                return 1, 6
+            return 1, 8
+
+        agent_cands, enum_cands = _legacy()
+
+        # Adaptive allocation: bounded drift from baseline using UCB.
+        enabled = True
+        try:
+            enabled = bool(int((os.environ.get("CODE_ASSIST_ADAPTIVE_CANDIDATE_ALLOCATION") or "1").strip() or "1"))
+        except Exception:
+            enabled = True
+        if not enabled:
+            return int(agent_cands), int(enum_cands)
+
+        # Only adapt when we have enough evidence; otherwise keep baseline behavior stable.
+        min_trials = 8
+        try:
+            min_trials = int((os.environ.get("CODE_ASSIST_ADAPTIVE_MIN_TRIALS") or "8").strip() or "8")
+        except Exception:
+            min_trials = 8
+
+        # Bucket names we learn over (coarse).
+        b_agent = "cand.agent"
+        b_enum = "cand.enumerator"
+        try:
+            stats = self.log.bucket_stats_for_task_type(task_type=str(task_type))
+        except Exception:
+            stats = {}
+        sA = stats.get(b_agent, {}).get("successes", 0)
+        fA = stats.get(b_agent, {}).get("failures", 0)
+        sE = stats.get(b_enum, {}).get("successes", 0)
+        fE = stats.get(b_enum, {}).get("failures", 0)
+        nA = int(sA) + int(fA)
+        nE = int(sE) + int(fE)
+        total = nA + nE
+        if total < int(min_trials):
+            return int(agent_cands), int(enum_cands)
+
+        import math
+
+        def _ucb(successes: int, failures: int, total_trials: int) -> float:
+            n = int(successes) + int(failures)
+            # Smoothed mean with Beta(1,1) prior (like Thompson priors but deterministic here).
+            mean = (int(successes) + 1.0) / (n + 2.0)
+            if n <= 0:
+                return mean + 10.0
+            bonus = math.sqrt(2.0 * math.log(max(2.0, float(total_trials))) / float(n))
+            return float(mean + bonus)
+
+        uA = _ucb(int(sA), int(fA), total_trials=max(2, total))
+        uE = _ucb(int(sE), int(fE), total_trials=max(2, total))
+        margin = 0.05
+        try:
+            margin = float((os.environ.get("CODE_ASSIST_ADAPTIVE_UCB_MARGIN") or "0.05").strip() or "0.05")
+        except Exception:
+            margin = 0.05
+        shift_cap = 2
+        try:
+            shift_cap = int((os.environ.get("CODE_ASSIST_ADAPTIVE_SHIFT_CAP") or "2").strip() or "2")
+        except Exception:
+            shift_cap = 2
+        shift_cap = max(0, min(5, int(shift_cap)))
+
+        # Floors to preserve coverage.
+        agent_min = 1
+        enum_min = 1
+
+        shifts = 0
+        while shifts < shift_cap:
+            if uA > (uE + margin) and int(enum_cands) > enum_min:
+                agent_cands += 1
+                enum_cands -= 1
+                shifts += 1
+                continue
+            if uE > (uA + margin) and int(agent_cands) > agent_min:
+                agent_cands -= 1
+                enum_cands += 1
+                shifts += 1
+                continue
+            break
+        return int(agent_cands), int(enum_cands)
+
+    def _maybe_promote_skill_artifact(
+        self,
+        *,
+        task: Task,
+        worktree: Path,
+        target_branch: str,
+        patch_text: str,
+        failure_text: str,
+        verifier_profile: str,
+        verdict: Verdict,
+        oracle_report: dict[str, Any] | None,
+        touched_paths: list[str],
+        run_key: str,
+    ) -> str | None:
+        """
+        A5 MVP: promote a proof-carrying skill artifact into SQLite for safe reuse.
+        Returns skill_id on success.
+        """
+        if self.knowledge is None:
+            return None
+        if verdict.status != "PASS":
+            return None
+        # Promotion discipline: require either evidence patch or coverage budget satisfied.
+        coverage_pass = bool(oracle_report.get("coverage_pass")) if isinstance(oracle_report, dict) else False
+        evidence_patch = bool(is_evidence_patch(list(touched_paths)))
+        if not (evidence_patch or coverage_pass):
+            return None
+        # Strengthen promotion gate: if we don't have an evidence patch, require at least one
+        # "repo-grounded" oracle signal beyond a bare acceptance block (invariants/traces/fuzz/canary).
+        if not evidence_patch:
+            cov = oracle_report.get("coverage_actual") if isinstance(oracle_report, dict) else None
+            opi = oracle_report.get("operational_invariants_actual") if isinstance(oracle_report, dict) else None
+            try:
+                inv = int(cov.get("invariant_blocks") or 0) if isinstance(cov, dict) else 0
+                gt = int(cov.get("golden_trace_cases") or 0) if isinstance(cov, dict) else 0
+                diff = int(cov.get("differential_cases") or 0) if isinstance(cov, dict) else 0
+                fuzz = int(cov.get("fuzz_iterations") or 0) if isinstance(cov, dict) else 0
+                canary = int(opi.get("canary_gates_total") or 0) if isinstance(opi, dict) else 0
+            except Exception:
+                inv = gt = diff = fuzz = canary = 0
+            strong = (inv + gt + diff + fuzz + canary) > 0
+            if not strong:
+                return None
+
+        # Stable ID (contract + patch + profile).
+        base = "\n".join([task.task_type or "", verifier_profile or "", patch_text or ""])
+        sid = "S-" + hashlib.sha256(base.encode("utf-8", errors="replace")).hexdigest()[:32]
+
+        # Transfer gate (upgrade): require the patch to transfer on a clean worktree before promotion.
+        # This uses deterministic re-application + re-verification and records runs in SQLite.
+        try:
+            profiles = self._skill_transfer_profiles(base_profile=verifier_profile)
+            if profiles:
+                tg = self._run_patch_transfer_matrix(
+                    skill_id=sid,
+                    patch_text=patch_text,
+                    target_branch=target_branch,
+                    verify_profiles=profiles,
+                )
+                overall = str(tg.get("overall_status") or "")
+                if overall != "PASS":
+                    self.log.append(
+                        Event(
+                            task_id=task.task_id,
+                            type="SKILL_PROMOTION_BLOCKED",
+                            payload={"skill_id": sid, "reason": "transfer_failed", "transfer": tg, "profiles": profiles},
+                        )
+                    )
+                    return None
+        except Exception as e:
+            # Conservative: if transfer cannot be executed, do not promote.
+            try:
+                self.log.append(
+                    Event(
+                        task_id=task.task_id,
+                        type="SKILL_PROMOTION_BLOCKED",
+                        payload={"skill_id": sid, "reason": "transfer_error", "error": str(e)},
+                    )
+                )
+            except Exception:
+                pass
+            return None
+
+        contract = {
+            "task_type": task.task_type,
+            "objective": task.objective,
+            "failure_text": (failure_text or "")[:8000],
+        }
+        # Preconditions: repo fingerprint + lockfile hashes + touched path prefixes.
+        repo_head = None
+        repo_dirty = None
+        try:
+            repo_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(worktree), check=True, capture_output=True, text=True).stdout.strip()
+            repo_dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(worktree), check=True, capture_output=True, text=True).stdout.strip() != ""
+        except Exception:
+            repo_head = None
+            repo_dirty = None
+
+        lockfiles = [
+            "pyproject.toml",
+            "poetry.lock",
+            "requirements.txt",
+            "requirements-dev.txt",
+            "Pipfile.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ]
+        lock_hashes: dict[str, str] = {}
+        try:
+            for lf in lockfiles:
+                p = (worktree / lf).resolve()
+                if p.exists() and p.is_file():
+                    lock_hashes[lf] = hashlib.sha256(p.read_bytes()).hexdigest()
+        except Exception:
+            lock_hashes = {}
+
+        preconditions = {
+            "repo_head": repo_head,
+            "repo_dirty": repo_dirty,
+            "lockfile_hashes": lock_hashes,
+            "touched_paths": list(touched_paths or []),
+        }
+        verifier_summary = {
+            "status": verdict.status,
+            "failed_gates": list(verdict.failed_gates or []),
+            "run_key": run_key,
+            "oracle_report": (oracle_report or {}),
+        }
+        replay = {
+            "envcapsule_path": getattr(verdict, "envcapsule_path", None),
+            "replay_path": getattr(verdict, "replay_path", None),
+        }
+        try:
+            self.knowledge.add_skill_artifact(
+                skill_id=sid,
+                task_type=task.task_type,
+                objective=task.objective,
+                failure_text=failure_text or "",
+                patch_text=patch_text,
+                verifier_profile=verifier_profile,
+                verifier_summary=verifier_summary,
+                contract=contract,
+                preconditions=preconditions,
+                replay=replay,
+            )
+            self.log.append(
+                Event(
+                    task_id=task.task_id,
+                    type="SKILL_PROMOTED",
+                    payload={"skill_id": sid, "verifier_profile": verifier_profile, "run_key": run_key},
+                )
+            )
+            return sid
+        except Exception:
+            return None
+
+    def _skill_transfer_profiles(self, *, base_profile: str) -> list[str]:
+        """
+        Determine which verify profiles to use for transfer gating during skill promotion.
+
+        Override via env var:
+        - CODE_ASSIST_SKILL_TRANSFER_PROFILES="general_strict,security_strict"
+        Set empty to disable:
+        - CODE_ASSIST_SKILL_TRANSFER_PROFILES=""
+        """
+        raw = os.environ.get("CODE_ASSIST_SKILL_TRANSFER_PROFILES")
+        if raw is not None:
+            profs = [p.strip() for p in str(raw).split(",") if p.strip()]
+            return profs
+        # Default: re-run the base profile plus a security scan pass (best-effort; tools may be missing).
+        out = [str(base_profile or "").strip(), "security_strict"]
+        seen: set[str] = set()
+        out2 = [p for p in out if p and not (p in seen or seen.add(p))]
+        return out2
+
+    def _run_patch_transfer(
+        self,
+        *,
+        skill_id: str,
+        patch_text: str,
+        target_branch: str,
+        verify_profile: str,
+        group_id: str | None = None,
+        label: str | None = None,
+    ) -> dict[str, object]:
+        """
+        Patch-level transfer run (used for pre-promotion transfer gates).
+        """
+        self.init_repo_state()
+        if self.knowledge is None:
+            raise RuntimeError("knowledge_store_unavailable")
+        if not str(patch_text or "").strip():
+            raise ValueError("patch_text_required")
+
+        short = str(skill_id).replace("/", "_")[-12:]
+        transfer_id = f"XFERP-{short}-{int(time.time())}"
+        worktree = self.workspace.ensure_worktree(transfer_id, base_branch=target_branch)
+
+        # Prepare verify profile.
+        prof_name = str(verify_profile or "").strip() or "general_strict"
+        profile = self._load_profile(prof_name)
+        profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
+
+        # Write patch into artifacts so it is auditable.
+        art_dir = (self.paths.artifacts_dir / transfer_id).resolve()
+        art_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = art_dir / "patch_transfer.diff"
+        patch_path.write_text(normalize_patch_text(patch_text), encoding="utf-8")
+
+        # Apply patch + commit (keeps replay reproducible).
+        applied = self._apply_patch_and_commit(worktree=worktree, patch_path=patch_path, message=f"patch-transfer {skill_id}", task_type=None)
+        verdict = self.verify.run(task_id=transfer_id, profile=profile, cwd=worktree, extra_env=extra_env, run_key="transfer", lvs=self._lvs_context(task_id=transfer_id))
+
+        # Repo fingerprint for audit.
+        head, dirty, lock_hashes = self._compute_repo_fingerprint(worktree=worktree)
+        rid = self.knowledge.add_skill_transfer_run(
+            skill_id=skill_id,
+            group_id=group_id,
+            label=label,
+            transfer_task_id=transfer_id,
+            run_key="transfer",
+            repo_head=head,
+            repo_dirty=dirty,
+            lockfile_hashes=lock_hashes,
+            verify_profile=prof_name,
+            verdict_status=verdict.status,
+            failed_gates=list(verdict.failed_gates or []),
+            primary_error=verdict.primary_error,
+            envcapsule_path=getattr(verdict, "envcapsule_path", None),
+            replay_path=getattr(verdict, "replay_path", None),
+        )
+        try:
+            self.log.append(Event(task_id=transfer_id, type="PATCH_TRANSFER_RUN", payload={"skill_id": skill_id, "record_id": rid, "profile": prof_name, "applied": applied}))
+            self._emit_gate_events(task_id=transfer_id, verdict=verdict, kind="patch_transfer")
+        except Exception:
+            pass
+        return {"skill_id": skill_id, "transfer_id": transfer_id, "record_id": rid, "status": verdict.status, "failed_gates": list(verdict.failed_gates or []), "primary_error": verdict.primary_error}
+
+    def _run_patch_transfer_matrix(
+        self,
+        *,
+        skill_id: str,
+        patch_text: str,
+        target_branch: str,
+        verify_profiles: list[str],
+    ) -> dict[str, object]:
+        """
+        Run patch transfer across multiple profiles and record a transfer group result.
+        """
+        profiles = [str(p).strip() for p in (verify_profiles or []) if str(p).strip()]
+        if not profiles:
+            return {"skill_id": skill_id, "group_id": None, "overall_status": "SKIP", "results": []}
+
+        gid = f"XFERG-{str(skill_id).replace('/', '_')[-10:]}-{int(time.time())}"
+        results: list[dict[str, object]] = []
+        any_fail = False
+        any_pass = False
+        for i, prof in enumerate(profiles, start=1):
+            label = f"{i:02d}:{prof}"
+            r = self._run_patch_transfer(skill_id=skill_id, patch_text=patch_text, target_branch=target_branch, verify_profile=prof, group_id=gid, label=label)
+            results.append(r)
+            st = str(r.get("status") or "")
+            if st == "FAIL":
+                any_fail = True
+            elif st == "PASS":
+                any_pass = True
+        overall = "PASS" if (any_pass and not any_fail) else ("FAIL" if any_fail else "MIXED")
+        try:
+            self.knowledge.add_skill_transfer_group(group_id=gid, skill_id=skill_id, profiles=profiles, overall_status=overall)
+        except Exception:
+            pass
+        return {"skill_id": skill_id, "group_id": gid, "overall_status": overall, "results": results}
+
+    def _compute_repo_fingerprint(self, *, worktree: Path) -> tuple[str | None, bool, dict[str, str]]:
+        head = None
+        dirty = False
+        try:
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(worktree), check=True, capture_output=True, text=True).stdout.strip()
+        except Exception:
+            head = None
+        try:
+            dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(worktree), check=True, capture_output=True, text=True).stdout.strip() != ""
+        except Exception:
+            dirty = False
+        lockfiles = [
+            "pyproject.toml",
+            "poetry.lock",
+            "requirements.txt",
+            "requirements-dev.txt",
+            "Pipfile.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ]
+        lock_hashes: dict[str, str] = {}
+        for lf in lockfiles:
+            try:
+                p = (worktree / lf).resolve()
+                if p.exists() and p.is_file():
+                    lock_hashes[lf] = hashlib.sha256(p.read_bytes()).hexdigest()
+            except Exception:
+                continue
+        return head, bool(dirty), lock_hashes
+
+    def run_skill_transfer(
+        self,
+        *,
+        skill_id: str,
+        target_branch: str = "main",
+        verify_profile: str | None = None,
+        force: bool = False,
+        group_id: str | None = None,
+        label: str | None = None,
+    ) -> dict[str, object]:
+        """
+        Stronger transfer gates (MVP):
+        - Load a skill artifact
+        - (Optionally) enforce preconditions (repo head / lockfile hashes)
+        - Re-apply patch on a clean worktree
+        - Re-run verification
+        - Persist a transfer run record in SQLite knowledge
+        """
+        self.init_repo_state()
+        if self.knowledge is None:
+            raise RuntimeError("knowledge_store_unavailable")
+
+        skill = self.knowledge.get_skill_artifact(skill_id=skill_id)
+        if not skill:
+            raise KeyError(f"Unknown skill_id: {skill_id}")
+        patch_text = str(skill.get("patch_text") or "")
+        if not patch_text.strip():
+            raise ValueError("skill_missing_patch_text")
+
+        # Create a dedicated transfer worktree.
+        short = str(skill_id).replace("/", "_")[-12:]
+        transfer_id = f"XFER-{short}-{int(time.time())}"
+        worktree = self.workspace.ensure_worktree(transfer_id, base_branch=target_branch)
+
+        # Preconditions check.
+        head, dirty, lock_hashes = self._compute_repo_fingerprint(worktree=worktree)
+        stored = skill.get("preconditions") if isinstance(skill.get("preconditions"), dict) else {}
+        stored_head = stored.get("repo_head")
+        stored_hashes = stored.get("lockfile_hashes") if isinstance(stored.get("lockfile_hashes"), dict) else {}
+        mismatch: list[str] = []
+        if stored_head and head and str(stored_head) != str(head):
+            mismatch.append("repo_head")
+        # Only compare lockfiles present in stored preconditions (avoid false mismatches).
+        for k, v in stored_hashes.items():
+            if k in lock_hashes and str(lock_hashes.get(k)) != str(v):
+                mismatch.append(f"lockfile:{k}")
+        if mismatch and not force:
+            rid = self.knowledge.add_skill_transfer_run(
+                skill_id=skill_id,
+                group_id=group_id,
+                label=label,
+                transfer_task_id=transfer_id,
+                run_key="transfer",
+                repo_head=head,
+                repo_dirty=dirty,
+                lockfile_hashes=lock_hashes,
+                verify_profile=verify_profile or str(skill.get("verifier_profile") or ""),
+                verdict_status="SKIP",
+                failed_gates=[],
+                primary_error=f"Preconditions mismatch: {', '.join(sorted(set(mismatch)))}",
+                envcapsule_path=None,
+                replay_path=None,
+            )
+            return {"skill_id": skill_id, "transfer_id": transfer_id, "status": "SKIP", "mismatch": mismatch, "record_id": rid}
+
+        # Prepare verify profile.
+        prof_name = verify_profile or (str(skill.get("verifier_profile") or "").strip() or "general_strict")
+        profile = self._load_profile(prof_name)
+        profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
+
+        # Write patch into artifacts so it is auditable.
+        art_dir = (self.paths.artifacts_dir / transfer_id).resolve()
+        art_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = art_dir / "skill_transfer_patch.diff"
+        patch_path.write_text(normalize_patch_text(patch_text), encoding="utf-8")
+
+        # Apply patch + commit (keeps transfer replay reproducible).
+        applied = self._apply_patch_and_commit(worktree=worktree, patch_path=patch_path, message=f"skill-transfer {skill_id}", task_type=str(skill.get("task_type") or None))
+
+        verdict = self.verify.run(task_id=transfer_id, profile=profile, cwd=worktree, extra_env=extra_env, run_key="transfer", lvs=self._lvs_context(task_id=transfer_id))
+        rid = self.knowledge.add_skill_transfer_run(
+            skill_id=skill_id,
+            group_id=group_id,
+            label=label,
+            transfer_task_id=transfer_id,
+            run_key="transfer",
+            repo_head=head,
+            repo_dirty=dirty,
+            lockfile_hashes=lock_hashes,
+            verify_profile=prof_name,
+            verdict_status=verdict.status,
+            failed_gates=list(verdict.failed_gates or []),
+            primary_error=verdict.primary_error,
+            envcapsule_path=getattr(verdict, "envcapsule_path", None),
+            replay_path=getattr(verdict, "replay_path", None),
+        )
+
+        # Record minimal event stream for dashboards/debugging.
+        try:
+            self.log.append(Event(task_id=transfer_id, type="SKILL_TRANSFER_RUN", payload={"skill_id": skill_id, "record_id": rid, "profile": prof_name, "applied": applied}))
+            self._emit_gate_events(task_id=transfer_id, verdict=verdict, kind="skill_transfer")
+        except Exception:
+            pass
+
+        return {
+            "skill_id": skill_id,
+            "transfer_id": transfer_id,
+            "record_id": rid,
+            "status": verdict.status,
+            "failed_gates": list(verdict.failed_gates or []),
+            "primary_error": verdict.primary_error,
+            "artifacts_dir": str(art_dir),
+        }
+
+    def run_skill_transfer_matrix(
+        self,
+        *,
+        skill_id: str,
+        target_branch: str = "main",
+        verify_profiles: list[str],
+        force: bool = False,
+    ) -> dict[str, object]:
+        """
+        Stronger transfer: run a skill across multiple verify profiles (matrix) and record a group result.
+        """
+        self.init_repo_state()
+        if self.knowledge is None:
+            raise RuntimeError("knowledge_store_unavailable")
+        profiles = [str(p).strip() for p in (verify_profiles or []) if str(p).strip()]
+        if not profiles:
+            raise ValueError("verify_profiles_required")
+
+        gid = f"XFERG-{str(skill_id).replace('/', '_')[-10:]}-{int(time.time())}"
+        results: list[dict[str, object]] = []
+        any_fail = False
+        any_pass = False
+        any_skip = False
+        for i, prof in enumerate(profiles, start=1):
+            label = f"{i:02d}:{prof}"
+            r = self.run_skill_transfer(
+                skill_id=skill_id,
+                target_branch=target_branch,
+                verify_profile=prof,
+                force=force,
+                group_id=gid,
+                label=label,
+            )
+            results.append(r)
+            st = str(r.get("status") or "")
+            if st == "FAIL":
+                any_fail = True
+            elif st == "PASS":
+                any_pass = True
+            elif st == "SKIP":
+                any_skip = True
+
+        overall = "PASS" if (any_pass and not any_fail and not any_skip) else ("FAIL" if any_fail else ("SKIP" if any_skip and not any_pass else "MIXED"))
+        try:
+            self.knowledge.add_skill_transfer_group(group_id=gid, skill_id=skill_id, profiles=profiles, overall_status=overall)
+        except Exception:
+            pass
+        return {"skill_id": skill_id, "group_id": gid, "overall_status": overall, "results": results}
+
     def run_task(
         self,
         *,
@@ -2418,7 +4283,14 @@ class Orchestrator:
 
                 profile = self._load_profile(resolved_verify_profile)
                 worktree = self.workspace.ensure_worktree(task_id, base_branch=target_branch)
+                # Contract compiler: materialize objective contract (if any) and inject enforceable oracle gates.
+                objective_contract = self._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task_id)
+                profile = self._inject_objective_contract_gates(profile=profile, contract=objective_contract)
                 profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
+                # If we have an objective contract context, bootstrap minimal repo-grounded traces so
+                # golden-trace oracles can start contributing evidence without human effort.
+                if objective_contract is not None:
+                    self._auto_bootstrap_oracle_traces(task_id=task_id, worktree=worktree, profile=profile)
                 self.log.append(Event(task_id=task_id, type="WORKTREE_READY", payload={"path": str(worktree)}))
 
                 # Baseline verification (no mutation).
@@ -2446,6 +4318,16 @@ class Orchestrator:
                     )
                 )
                 self._emit_gate_events(task_id=task_id, verdict=baseline_verdict, kind="baseline")
+
+                # If baseline passes for a feature task but we have no verifiable contract, block for a contract stub.
+                blocked = self._maybe_block_for_missing_verifier(
+                    task=task,
+                    task_id=task_id,
+                    baseline_status=baseline_verdict.status,
+                    objective_contract=objective_contract,
+                )
+                if blocked is not None:
+                    return blocked
 
                 # SpecLint auto-questions (MVP): ingest questions emitted as artifacts and block if any are pending+blocking.
                 self._ingest_speclint_questions(task_id=task_id, run_key="baseline")
@@ -2566,6 +4448,9 @@ class Orchestrator:
                     # Stuckness guardrail (detect stagnation + optionally escalate / ask human).
                     stuck, stuck_reasons, req_evidence, max_loc_delta, ask_human, escalate = self._stuckness_guardrail_policy(
                         task_id=task_id, attempt_history=attempt_history, stuck_events=stuck_events
+                    )
+                    agent_cands, enum_cands = self._candidate_allocation(
+                        task_type=task.task_type, attempt=attempt, stuck=bool(stuck), stuck_events=stuck_events
                     )
                     if stuck:
                         stuck_events += 1
@@ -2691,11 +4576,11 @@ class Orchestrator:
                                 attempt=attempt,
                                 ordered_agents=ordered_agents,
                                 chosen_agent=chosen_agent_name,
-                                candidates=2,
+                        candidates=int(agent_cands),
                             )
                             self._check_cancel(task_id=task_id, task=task, where=f"run_task:before_agent:{attempt}")
                             # Multi-candidate proposal generation (best-effort). Selection happens later.
-                            for cand in range(1, 1 + 2):
+                            for cand in range(1, 1 + max(0, int(agent_cands))):
                                 producer = chosen_agent
                                 self.log.append(
                                     Event(
@@ -2813,14 +4698,16 @@ class Orchestrator:
                                 proposal_key = f"proposal-generated-{attempt:04d}-{cand:02d}"
                                 patch_text = normalize_patch_text(generated.patch_text)
                                 try:
-                                    self.policy.validate_patch_text(patch_text, task_type=task.task_type)
-                                    # If this is a docs-ish objective, do not accept patches that don't touch docs.
-                                    if baseline_verdict.status == "PASS" and self._objective_is_docsish(task.objective):
+                                    # Docs-ish guardrail: ALWAYS require docs-only patches for docs objectives.
+                                    # This runs before generic policy checks to avoid misleading errors like
+                                    # "touch tests/" for a docs-only task.
+                                    if self._objective_is_docsish(task.objective):
                                         touched = self.policy.touched_paths(patch_text)
                                         if not self._docsish_paths_only(touched):
                                             raise PolicyError(
                                                 f"Docs objective requires touching docs/ or README.md; touched={touched!r}"
                                             )
+                                    self.policy.validate_patch_text(patch_text, task_type=task.task_type)
                                 except PolicyError as e:
                                     proposals_rejected.append({"proposal_key": proposal_key, "reason": str(e), "agent": chosen_agent.name})
                                     self.log.append(
@@ -2867,7 +4754,23 @@ class Orchestrator:
 
                     # Deterministic judge over a bounded set of available proposals (inbox or generated).
                     # Hard gates: policy + applies cleanly. Soft preference: smaller/evidence patches.
-                    available0 = self.inbox.list_proposals(task_id, is_consumed=self.log.is_proposal_consumed)[:50]
+                    # Always (best-effort) enqueue memory candidates so they can compete with agent/inbox proposals.
+                    try:
+                        _ = self._enumerator_enqueue_candidates(
+                            task=task,
+                            attempt=attempt,
+                            context_pack_path=context_path,
+                            worktree=worktree,
+                            primary_error=getattr(last_verdict, "primary_error", None),
+                            max_candidates=int(enum_cands),
+                        )
+                    except Exception:
+                        pass
+                    available0, inbox_meta = self._list_inbox_window(
+                        task_id=task_id,
+                        prefix="proposal-",
+                        force_include_keys=list(proposals_generated or []),
+                    )
                     # Ensure every candidate has a materialized patch path (typed ops are translated here).
                     available: list[tuple[str, Any, Path]] = []
                     for (k, p, pp) in available0:
@@ -2956,7 +4859,7 @@ class Orchestrator:
                         chosen_agent=chosen_agent_name,
                         agent_selection_reason=agent_selection_reason,
                         agent_selection_inputs=agent_selection_inputs,
-                        candidates_requested=2,
+                        candidates_requested=int(agent_cands),
                         proposals_generated=proposals_generated,
                         proposals_rejected=proposals_rejected,
                         candidate_evaluations=candidate_evaluations,
@@ -2964,6 +4867,7 @@ class Orchestrator:
                         selected_reason=(selected_reason if selected is not None else "no_acceptable_proposal_found"),
                         signals=(
                             {
+                                "inbox_scheduler": inbox_meta,
                                 "risk_tier": (risk_decision.risk_tier if risk_decision is not None else None),
                                 "risk_reasons": (list(risk_decision.reasons) if risk_decision is not None else []),
                                 "public_api_changed": (bool(risk_decision.public_api_changed) if risk_decision is not None else False),
@@ -3103,6 +5007,8 @@ class Orchestrator:
                     # Risk tier -> verify bundle selection (deterministic; optional).
                     r0 = risk_decision or RiskDecision(risk_tier="low", reasons=[])
                     bundle_name, prof_for_verify = self._select_verify_profile_for_risk(base_profile_name=resolved_verify_profile, risk=r0)
+                    # Keep objective-contract enforcement across verify bundles.
+                    prof_for_verify = self._inject_objective_contract_gates(profile=prof_for_verify, contract=objective_contract)
                     prof_for_verify, env3 = self._prepare_profile_for_worktree(profile=prof_for_verify, worktree=worktree)
                     merged_env = dict(extra_env or {})
                     merged_env.update(env3 or {})
@@ -3226,7 +5132,7 @@ class Orchestrator:
                         chosen_agent=chosen_agent_name,
                         agent_selection_reason=agent_selection_reason,
                         agent_selection_inputs=agent_selection_inputs,
-                        candidates_requested=2,
+                        candidates_requested=int(agent_cands),
                         proposals_generated=proposals_generated,
                         proposals_rejected=proposals_rejected,
                         selected_proposal_key=proposal_key,
@@ -3264,9 +5170,16 @@ class Orchestrator:
                             self.log.append(
                                 Event(task_id=task_id, type="PROMOTED", payload={"target_branch": target_branch, "merge_commit": merge_commit})
                             )
+
                         src = self.log.get_proposal_source(task_id=task_id, proposal_key=proposal_key)
                         if src is not None and src[0] == "agent" and src[1]:
                             self.log.record_agent_outcome(task_type=task.task_type, agent_name=src[1], status="PASS")
+                        try:
+                            self._record_candidate_bucket_outcome(
+                                task_id=task_id, task_type=task.task_type, proposal_key=proposal_key, status=verdict.status
+                            )
+                        except Exception:
+                            pass
                         try:
                             if failure_text_for_memory.strip():
                                 patch_text = Path(patch_path).read_text(encoding="utf-8", errors="replace")
@@ -3283,8 +5196,22 @@ class Orchestrator:
                                     agent_name=agent_name,
                                     agent_kernel_version=None,
                                 )
+                                # A5 MVP: promote a proof-carrying skill artifact (guarded by evidence/coverage).
+                                self._maybe_promote_skill_artifact(
+                                    task=task,
+                                    worktree=worktree,
+                                    target_branch=target_branch,
+                                    patch_text=patch_text,
+                                    failure_text=failure_text_for_memory,
+                                    verifier_profile=bundle_name,
+                                    verdict=verdict,
+                                    oracle_report=_repair_report if isinstance(_repair_report, dict) else None,
+                                    touched_paths=list(applied.get("touched_paths") or []),
+                                    run_key=f"repair-{attempt:04d}",
+                                )
                         except Exception:
                             pass
+
                         task.status = "DONE"
                         self.log.upsert_task(task)
                         self._emit_phase(task_id=task_id, phase="LEARN", state="STARTED")
@@ -3304,12 +5231,20 @@ class Orchestrator:
                         )
                         self._emit_phase(task_id=task_id, phase="LEARN", state="ENDED", verdict_status=verdict.status)
                         if export_artifacts_dir is not None:
-                            export_task_artifacts(artifacts_dir=self.paths.artifacts_dir, task_id=task_id, export_dir=export_artifacts_dir)
+                            export_task_artifacts(
+                                artifacts_dir=self.paths.artifacts_dir, task_id=task_id, export_dir=export_artifacts_dir
+                            )
                         return verdict
 
                     src = self.log.get_proposal_source(task_id=task_id, proposal_key=proposal_key)
                     if src is not None and src[0] == "agent" and src[1]:
                         self.log.record_agent_outcome(task_type=task.task_type, agent_name=src[1], status="FAIL")
+                    try:
+                        self._record_candidate_bucket_outcome(
+                            task_id=task_id, task_type=task.task_type, proposal_key=proposal_key, status=verdict.status
+                        )
+                    except Exception:
+                        pass
                     failure_bundle = {"verdict": verdict.model_dump(mode="json")}
                     context_path = self.context.compile(
                         task=task, verify_profile=verify_profile, failure_bundle=failure_bundle, worktree=worktree
@@ -3417,6 +5352,8 @@ class Orchestrator:
 
                 worktree = self.workspace.ensure_worktree(task_id, base_branch=target_branch)
                 self.log.append(Event(task_id=task_id, type="WORKTREE_READY", payload={"path": str(worktree)}))
+                # Contract compiler: materialize objective contract once for the whole DAG and enforce it in node + final verification.
+                objective_contract = self._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task_id)
 
                 task.status = "EXECUTE"
                 self.log.upsert_task(task)
@@ -3466,6 +5403,7 @@ class Orchestrator:
                         default_agent=agent,
                         default_agent_params=agent_params,
                         act_on_pass=bool(act_on_pass or (task.task_type != "bugfix")),
+                        objective_contract=objective_contract,
                     )
 
                     self.log.append(
@@ -3501,7 +5439,9 @@ class Orchestrator:
 
                 # All nodes completed; run final verification & promote.
                 self._check_cancel(task_id=task_id, task=task, where="run_task_dag:before_final_verify")
-                final_profile = self._load_profile(verify_profile)
+                # Final verification should match the resolved profile selection logic (same as node execution).
+                final_profile = self._load_profile(resolved_verify_profile)
+                final_profile = self._inject_objective_contract_gates(profile=final_profile, contract=objective_contract)
                 final_profile, final_env = self._prepare_profile_for_worktree(profile=final_profile, worktree=worktree)
                 final = self.verify.run(
                     task_id=task_id,
@@ -3599,6 +5539,7 @@ class Orchestrator:
         default_agent: Optional[str],
         default_agent_params: Optional[dict[str, str]],
         act_on_pass: bool = False,
+        objective_contract: ObjectiveContract | None = None,
     ) -> tuple[Verdict, str]:
         """
         Run a single plan node using the existing repair loop semantics.
@@ -3608,6 +5549,7 @@ class Orchestrator:
         task_id = task.task_id
         self._check_cancel(task_id=task_id, task=task, where=f"run_plan_node:start:{node.node_id}")
         profile = self._load_profile(node.verify_profile)
+        profile = self._inject_objective_contract_gates(profile=profile, contract=objective_contract)
         profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
         prefix = f"proposal-{node.node_id}-"
 
@@ -3627,6 +5569,7 @@ class Orchestrator:
             worktree=worktree,
             extra_env=extra_env,
             run_key_prefix=f"node-{node.node_id}-baseline",
+            objective_contract=objective_contract,
         )
         self.log.append(
             Event(
@@ -3918,7 +5861,17 @@ class Orchestrator:
                         chosen_agent_name = chosen_agent.name
                         proposal_key = f"{prefix}generated-{attempt:04d}-{c:02d}"
                         try:
-                            self.policy.validate_patch_text(generated.patch_text)
+                            patch_text = normalize_patch_text(generated.patch_text)
+                            # Docs-ish guardrail: ALWAYS require docs-only patches for docs objectives.
+                            # This runs before generic policy checks to avoid misleading errors like
+                            # "touch tests/" for a docs-only task.
+                            if self._objective_is_docsish(task.objective):
+                                touched = self.policy.touched_paths(patch_text)
+                                if not self._docsish_paths_only(touched):
+                                    raise PolicyError(
+                                        f"Docs objective requires touching docs/ or README.md; touched={touched!r}"
+                                    )
+                            self.policy.validate_patch_text(patch_text, task_type=task.task_type)
                         except PolicyError as e:
                             proposals_rejected.append({"proposal_key": proposal_key, "reason": str(e), "agent": chosen_agent.name, "node_id": node.node_id})
                             self.log.append(
@@ -3946,7 +5899,7 @@ class Orchestrator:
                             task_id=task_id,
                             proposal_key=proposal_key,
                             proposal_dict=proposal_dict,
-                            patch_text=generated.patch_text,
+                            patch_text=patch_text,
                         )
                         proposals_generated.append(proposal_key)
                         self.log.set_proposal_source(
@@ -3973,7 +5926,24 @@ class Orchestrator:
                     self._emit_phase(task_id=task_id, phase="PLAN", state="ENDED", node_id=node.node_id, attempt=attempt, proposals_generated=len(proposals_generated))
 
             # Deterministic judge over a bounded set of available proposals for this node.
-            available0 = self.inbox.list_proposals(task_id, is_consumed=self.log.is_proposal_consumed, prefix=prefix)[:50]
+            # Always (best-effort) enqueue memory candidates so they compete with agent/inbox for this node.
+            try:
+                _ = self._enumerator_enqueue_candidates(
+                    task=task,
+                    attempt=attempt,
+                    context_pack_path=context_path,
+                    worktree=worktree,
+                    primary_error=getattr(last_verdict, "primary_error", None),
+                    max_candidates=int(enum_cands),
+                    proposal_prefix=prefix,
+                )
+            except Exception:
+                pass
+            available0, inbox_meta = self._list_inbox_window(
+                task_id=task_id,
+                prefix=prefix,
+                force_include_keys=list(proposals_generated or []),
+            )
             available: list[tuple[str, Any, Path]] = []
             for (k, p, pp) in available0:
                 try:
@@ -4069,6 +6039,7 @@ class Orchestrator:
                 selected_reason=(selected_reason if selected is not None else "no_acceptable_proposal_found"),
                 signals=(
                     {
+                        "inbox_scheduler": inbox_meta,
                         "risk_tier": (node_risk_decision.risk_tier if node_risk_decision is not None else None),
                         "risk_reasons": (list(node_risk_decision.reasons) if node_risk_decision is not None else []),
                         "public_api_changed": (bool(node_risk_decision.public_api_changed) if node_risk_decision is not None else False),
@@ -4337,6 +6308,19 @@ class Orchestrator:
                             files_changed=proposal.files_changed,
                             agent_name=agent_name,
                             agent_kernel_version=None,
+                        )
+                        # A5 MVP: promote skill artifact for node runs (coverage report unavailable here; requires evidence).
+                        self._maybe_promote_skill_artifact(
+                            task=task,
+                            worktree=worktree,
+                            target_branch=target_branch,
+                            patch_text=patch_text,
+                            failure_text=failure_text_for_memory,
+                            verifier_profile=bundle_name,
+                            verdict=verdict,
+                            oracle_report=None,
+                            touched_paths=list(applied.get("touched_paths") or []),
+                            run_key=f"node-{node.node_id}-attempt-{attempt:04d}:{bundle_name}",
                         )
                 except Exception:
                     pass

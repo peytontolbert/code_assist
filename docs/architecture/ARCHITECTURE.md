@@ -16,6 +16,8 @@ This doc is intentionally concise and points you to the canonical code.
   - Executes deterministic gates from a `VerifyProfile` (local or docker sandbox) and persists logs + verdict.
 - **Policy**: `code_assist.orchestrator.policy.PolicyEngine`
   - Validates patches/paths/commands; enforces deny-lists and “production change requires tests/specs” rules.
+- **Context packs**: `code_assist.orchestrator.context_pack.ContextPackCompiler`
+  - Builds deterministic context packs from repo state, domain docs, and optional world-model knowledge.
 - **Event log**: `code_assist.orchestrator.log` (SQLite) + `artifacts/<TASK_ID>/events.jsonl`
   - SQLite is the source of truth; JSONL is a convenient export/streaming artifact.
 - **CLI**: `code_assist.cli` (`code-assist` entrypoint)
@@ -28,6 +30,8 @@ This doc is intentionally concise and points you to the canonical code.
 - `.code_assist/db.sqlite3`: canonical event/task store
 - `.code_assist/inbox/<TASK_ID>/`: untrusted proposals (`proposal-*.json` + `patch-*.diff`)
 - `.code_assist/artifacts/<TASK_ID>/`: gate logs, verdict, jsonl stream, incident/oracle artifacts
+- `.code_assist/artifacts/<TASK_ID>/context_pack.json`: execution context pack
+- `.code_assist/artifacts/<TASK_ID>/planning_context_pack.json`: planning context pack
 - `.code_assist/artifacts/<TASK_ID>/decisions/`: **decision_record** artifacts per attempt/node (machine-queryable “why”)
 - `.code_assist/artifacts/<TASK_ID>/verdicts/`: **verdict** artifacts per verification run (machine-queryable “outcome”)
 - `.code_assist/profiles/*.json`: verification profiles
@@ -59,4 +63,3 @@ To enforce these continuously (recommended for CI), use the `contracts_strict` v
 ### Invariants and contracts
 
 See `docs/architecture/spec/invariants.md` for the invariant-level spec and the rationale behind the guardrails.
-

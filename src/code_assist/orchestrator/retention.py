@@ -122,7 +122,8 @@ def prune_artifacts(
     files_compressed = 0
     if compress_logs:
         for p in keep:
-            files_compressed += compress_gate_logs(artifacts_dir=artifacts_dir, task_id=p.name)
+            # Compress both setup + gate logs for kept tasks.
+            files_compressed += compress_task_logs(artifacts_dir=artifacts_dir, task_id=p.name)
 
     return RetentionResult(tasks_seen=tasks_seen, tasks_deleted=tasks_deleted, files_compressed=files_compressed)
 

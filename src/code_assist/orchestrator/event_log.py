@@ -91,6 +91,18 @@ class SQLiteEventLog:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS proposal_bucket_stats (
+                  task_type TEXT NOT NULL,
+                  bucket TEXT NOT NULL,
+                  successes INTEGER NOT NULL,
+                  failures INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (task_type, bucket)
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS task_kv (
                   task_id TEXT NOT NULL,
                   key TEXT NOT NULL,
@@ -322,6 +334,50 @@ class SQLiteEventLog:
                     "UPDATE agent_stats SET successes=?, failures=?, updated_at=? WHERE task_type=? AND agent_name=?",
                     (successes, failures, utc_now().isoformat(), task_type, agent_name),
                 )
+
+    def record_bucket_outcome(self, *, task_type: str, bucket: str, status: str) -> None:
+        """
+        Record an outcome for a scheduler bucket (e.g. agent vs enumerator) for adaptive allocation.
+        """
+        if status not in {"PASS", "FAIL"}:
+            raise ValueError("status must be PASS or FAIL")
+        b = (bucket or "").strip() or "unknown"
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT successes, failures FROM proposal_bucket_stats WHERE task_type=? AND bucket=?",
+                (task_type, b),
+            ).fetchone()
+            if row is None:
+                successes = 1 if status == "PASS" else 0
+                failures = 1 if status == "FAIL" else 0
+                conn.execute(
+                    "INSERT INTO proposal_bucket_stats (task_type, bucket, successes, failures, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (task_type, b, successes, failures, utc_now().isoformat()),
+                )
+            else:
+                successes, failures = int(row[0]), int(row[1])
+                if status == "PASS":
+                    successes += 1
+                else:
+                    failures += 1
+                conn.execute(
+                    "UPDATE proposal_bucket_stats SET successes=?, failures=?, updated_at=? WHERE task_type=? AND bucket=?",
+                    (successes, failures, utc_now().isoformat(), task_type, b),
+                )
+
+    def bucket_stats_for_task_type(self, *, task_type: str) -> dict[str, dict[str, int]]:
+        """
+        Return {bucket: {successes, failures}} for a task_type.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT bucket, successes, failures FROM proposal_bucket_stats WHERE task_type=? ORDER BY bucket ASC",
+                (task_type,),
+            ).fetchall()
+        out: dict[str, dict[str, int]] = {}
+        for b, s, f in rows:
+            out[str(b)] = {"successes": int(s or 0), "failures": int(f or 0)}
+        return out
 
     def list_agent_stats(self) -> list[dict[str, object]]:
         with self._conn() as conn:

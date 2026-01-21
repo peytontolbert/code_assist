@@ -11,14 +11,23 @@ and per-node artifacts even for “simple” objectives.
 ### Directory layout (per task)
 
 - **Events (streaming)**: `.code_assist/artifacts/<TASK_ID>/events.jsonl`
+- **Context packs**:
+  - Execution: `.code_assist/artifacts/<TASK_ID>/context_pack.json`
+  - Planning: `.code_assist/artifacts/<TASK_ID>/planning_context_pack.json`
 - **Decision records (per attempt / optional per node)**: `.code_assist/artifacts/<TASK_ID>/decisions/`
   - Node-scoped (DAG runs): `.code_assist/artifacts/<TASK_ID>/decisions/<NODE_ID>/attempt-0001.json`
   - Non-node tasks: `.code_assist/artifacts/<TASK_ID>/decisions/attempt-0001.json`
 - **Node specs (DAG plan contracts)**: `.code_assist/artifacts/<TASK_ID>/specs/<NODE_ID>.json`
+- **Plan candidates**: `.code_assist/artifacts/<TASK_ID>/plan_candidates/attempt-0001.json`
+- **Plan lint results**: `.code_assist/artifacts/<TASK_ID>/plan_lint.json` and `plan_lint/attempt-0001.json`
+- **Planning search**: `.code_assist/artifacts/<TASK_ID>/planning_search/latest.json`
 - **Verdicts (per verification run)**: `.code_assist/artifacts/<TASK_ID>/verdicts/<RUN_KEY>.json`
   - Example run keys: `baseline`, `repair-0001`, `final`, `node-main-baseline`, etc.
 - **Learning bundle (per task run)**: `.code_assist/artifacts/<TASK_ID>/learning.json`
   - Compatibility alias: `.code_assist/artifacts/<TASK_ID>/learn.json`
+- **Typed-ops patches**: `.code_assist/artifacts/<TASK_ID>/typed_ops/<PROPOSAL_KEY>.diff` (or node-scoped)
+- **Oracle artifacts**: `.code_assist/artifacts/<TASK_ID>/oracle/**` (docs-as-tests, traces, spec_lint, properties, etc.)
+- **Incident artifacts**: `.code_assist/artifacts/<TASK_ID>/incident/<KIND>/<TS>.json`
 
 ### Decision record (`decisions/.../attempt-####.json`)
 
@@ -88,4 +97,8 @@ After applying a proposal patch, the orchestrator writes a deterministic “obse
 The JSON delta includes (best-effort): `touched_paths`, `diffstat`, and `risk_tier`/reasons. The path is also
 referenced from `PROPOSAL_APPLIED` events as `observation_delta_json`.
 
+### Oracle artifacts (`oracle/...`)
+
+Oracle gates write structured artifacts per gate run (specs, compile results, run summaries, diffs, generated tests).
+Human-in-loop question/answer flows are stored under `oracle/human/` (see `task-question` / `task-answer`).
 

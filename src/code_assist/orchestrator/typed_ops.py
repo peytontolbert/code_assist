@@ -17,7 +17,12 @@ class TranslateResult:
     touched_paths: list[str]
 
 
-_DEF_RE = re.compile(r"^(?P<indent>[ \t]*)def[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\(", re.MULTILINE)
+# Match both sync + async defs. We use this for deterministic block finding.
+_DEF_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:async[ \t]+)?def[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\(",
+    re.MULTILINE,
+)
+_CLASS_RE = re.compile(r"^(?P<indent>[ \t]*)class[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*[(:]", re.MULTILINE)
 
 
 def _unified_diff(*, rel_path: str, old: str, new: str) -> str:
@@ -38,17 +43,26 @@ def _find_function_block(py_text: str, fn_name: str) -> tuple[int, int]:
     Heuristic but deterministic: finds 'def fn_name(' at column 0 and takes until next
     top-level def/class (column 0) or EOF.
     """
-    matches = list(_DEF_RE.finditer(py_text))
-    for i, m in enumerate(matches):
-        if m.group("name") != fn_name:
+    # Build a combined list of top-level def/class starts to decide block boundaries.
+    # IMPORTANT: Only operate on top-level functions (indent == "") to avoid surprising
+    # modifications to nested defs or methods.
+    starts: list[tuple[int, str, str]] = []  # (idx, kind, name)
+    for m in _DEF_RE.finditer(py_text):
+        if m.group("indent") == "":
+            starts.append((m.start(), "def", m.group("name")))
+    for m in _CLASS_RE.finditer(py_text):
+        if m.group("indent") == "":
+            starts.append((m.start(), "class", m.group("name")))
+    starts.sort(key=lambda x: x[0])
+
+    for i, (idx, kind, name) in enumerate(starts):
+        if kind != "def" or name != fn_name:
             continue
-        start = m.start()
-        # Find next top-level def (indent == "") after this function.
+        start = idx
         end = len(py_text)
-        for m2 in matches[i + 1 :]:
-            if m2.group("indent") == "":
-                end = m2.start()
-                break
+        for (idx2, _k2, _n2) in starts[i + 1 :]:
+            end = idx2
+            break
         return start, end
     raise TypedOpError(f"function_not_found:{fn_name}")
 

@@ -489,6 +489,11 @@ class VerificationRunner:
                             cases_total += 1
                             case_start = time.time()
                             case_cwd = (cwd / c.cwd).resolve() if c.cwd else cwd
+                            # Defense-in-depth: trace case cwd must stay within repo root.
+                            try:
+                                case_cwd.relative_to(cwd.resolve())
+                            except Exception:
+                                raise PolicyError(f"golden_traces case cwd escapes repo root: {c.cwd!r}")
                             case_env = dict(env)
                             if c.env:
                                 case_env.update({str(k): str(v) for k, v in c.env.items()})
@@ -849,6 +854,10 @@ class VerificationRunner:
                             cases_total += 1
 
                             base_cwd = (cwd / c.baseline.cwd).resolve() if c.baseline.cwd else cwd
+                            try:
+                                base_cwd.relative_to(cwd.resolve())
+                            except Exception:
+                                raise PolicyError(f"metamorphic baseline cwd escapes repo root: {c.baseline.cwd!r}")
                             base_env = dict(step_env)
                             if isinstance(c.baseline.env, dict):
                                 base_env.update({str(k): str(v) for k, v in c.baseline.env.items()})
@@ -867,6 +876,10 @@ class VerificationRunner:
 
                             for v in c.variants:
                                 v_cwd = (cwd / v.run.cwd).resolve() if v.run.cwd else cwd
+                                try:
+                                    v_cwd.relative_to(cwd.resolve())
+                                except Exception:
+                                    raise PolicyError(f"metamorphic variant cwd escapes repo root: {v.run.cwd!r}")
                                 v_env = dict(step_env)
                                 if isinstance(v.run.env, dict):
                                     v_env.update({str(k): str(val) for k, val in v.run.env.items()})
@@ -1050,6 +1063,10 @@ class VerificationRunner:
                             cases_total += 1
                             case_start = time.time()
                             case_cwd = (cwd / c.cwd).resolve() if c.cwd else cwd
+                            try:
+                                case_cwd.relative_to(cwd.resolve())
+                            except Exception:
+                                raise PolicyError(f"differential_traces case cwd escapes repo root: {c.cwd!r}")
 
                             if self.policy is not None:
                                 self.policy.validate_command(list(c.cmd_a), kind="gate")
@@ -3175,38 +3192,44 @@ class VerificationRunner:
         if extra_env:
             env.update({str(k): str(v) for k, v in extra_env.items()})
 
-        # EnvCapsule artifacts (Task 18): capture the environment/toolchain inputs for this verify run.
+        # Preflight: run setup-free gates (currently: spec_lint) BEFORE running setup.
+        #
+        # Motivation:
+        # - SpecLint is a pure repo-content lint (no venv, no external tools).
+        # - Running expensive setup first is wasted work when SpecLint fails hard.
+        preflight_gates: list[object] = []
+        remaining_gates: list[object] = []
+        for g in list(profile.gates or []):
+            try:
+                if getattr(g, "type", "cmd") == "spec_lint":
+                    preflight_gates.append(g)
+                else:
+                    remaining_gates.append(g)
+            except Exception:
+                remaining_gates.append(g)
+
+        # EnvCapsule artifacts: capture the environment/toolchain inputs for this verify run.
+        envcapsule_path: str | None = None
         try:
-            write_envcapsule(artifacts_dir=self.artifacts_dir, task_id=task_id, run_key=run_key, cwd=cwd, env=env, sandbox=sandbox)
+            ep = write_envcapsule(artifacts_dir=self.artifacts_dir, task_id=task_id, run_key=run_key, cwd=cwd, env=env, sandbox=sandbox)
+            envcapsule_path = str(ep)
         except Exception:
             pass
 
-        if profile.setup:
-            setup_results, setup_failed, setup_log_refs, setup_primary = self._run_steps(
-                kind="setup",
-                task_id=task_id,
-                run_key=run_key,
-                steps=list(profile.setup),
-                cwd=cwd,
-                sandbox=sandbox,
-                out_dir=setup_dir,
-                env=env,
-                profile=profile,
-                suite_deadline_ts=suite_deadline_ts,
-                lvs=None,
-            )
-            log_refs.extend(setup_log_refs)
-            if setup_failed:
-                failed_gates.extend(setup_failed)
-            if primary_error is None and setup_primary is not None:
-                primary_error = setup_primary
-
-        if not failed_gates:
-            gate_results, gate_failed, gate_log_refs, gate_primary = self._run_steps(
+        # Run preflight gates first (if any).
+        preflight_hard_failed = False
+        if preflight_gates:
+            hard_by_name: dict[str, bool] = {}
+            for g in preflight_gates:
+                try:
+                    hard_by_name[str(getattr(g, "name", ""))] = bool(getattr(g, "hard", True))
+                except Exception:
+                    pass
+            pre_results, pre_failed, pre_log_refs, pre_primary = self._run_steps(
                 kind="gate",
                 task_id=task_id,
                 run_key=run_key,
-                steps=list(profile.gates),
+                steps=list(preflight_gates),
                 cwd=cwd,
                 sandbox=sandbox,
                 out_dir=gates_dir,
@@ -3215,10 +3238,111 @@ class VerificationRunner:
                 suite_deadline_ts=suite_deadline_ts,
                 lvs=lvs,
             )
-            log_refs.extend(gate_log_refs)
-            failed_gates.extend(gate_failed)
-            if primary_error is None and gate_primary is not None:
-                primary_error = gate_primary
+            gate_results.extend(pre_results)
+            log_refs.extend(pre_log_refs)
+            failed_gates.extend(pre_failed)
+            if primary_error is None and pre_primary is not None:
+                primary_error = pre_primary
+            # Only short-circuit the rest of verification when a *hard* preflight gate fails.
+            for r in pre_results:
+                if r.status != "FAIL":
+                    continue
+                if hard_by_name.get(str(r.name), True):
+                    preflight_hard_failed = True
+                    break
+
+        # If a hard preflight gate failed, short-circuit without running setup or remaining gates.
+        if not preflight_hard_failed:
+            setup_failed: list[str] = []
+            if profile.setup:
+                setup_results, setup_failed, setup_log_refs, setup_primary = self._run_steps(
+                    kind="setup",
+                    task_id=task_id,
+                    run_key=run_key,
+                    steps=list(profile.setup),
+                    cwd=cwd,
+                    sandbox=sandbox,
+                    out_dir=setup_dir,
+                    env=env,
+                    profile=profile,
+                    suite_deadline_ts=suite_deadline_ts,
+                    lvs=None,
+                )
+                log_refs.extend(setup_log_refs)
+                if setup_failed:
+                    failed_gates.extend(setup_failed)
+                if primary_error is None and setup_primary is not None:
+                    primary_error = setup_primary
+
+            # Preserve original semantics: if setup fails, do not run gates.
+            if not setup_failed and remaining_gates:
+                more_results, gate_failed, gate_log_refs, gate_primary = self._run_steps(
+                    kind="gate",
+                    task_id=task_id,
+                    run_key=run_key,
+                    steps=list(remaining_gates),
+                    cwd=cwd,
+                    sandbox=sandbox,
+                    out_dir=gates_dir,
+                    env=env,
+                    profile=profile,
+                    suite_deadline_ts=suite_deadline_ts,
+                    lvs=lvs,
+                )
+                gate_results.extend(more_results)
+                log_refs.extend(gate_log_refs)
+                failed_gates.extend(gate_failed)
+                if primary_error is None and gate_primary is not None:
+                    primary_error = gate_primary
+
+        # Replay metadata + helper script (best-effort): makes this verification run re-executable.
+        replay_path: str | None = None
+        try:
+            replay_dir = (self.artifacts_dir / task_id / "replay").resolve()
+            replay_dir.mkdir(parents=True, exist_ok=True)
+            replay_obj = {
+                "task_id": task_id,
+                "run_key": run_key,
+                "safe_run": safe_run,
+                "cwd": str(cwd),
+                "profile": profile.model_dump(mode="json"),
+                "sandbox": (sandbox.model_dump(mode="json") if sandbox is not None else None),
+                "envcapsule_path": envcapsule_path,
+            }
+            rp = (replay_dir / f"{safe_run}.json").resolve()
+            rp.write_text(json.dumps(redact_json(replay_obj), indent=2), encoding="utf-8")
+            replay_path = str(rp)
+
+            # Replay helper script prefers the first-class CLI verify entrypoint so
+            # special gate types (docs_as_tests, fuzz, traces, etc.) replay correctly.
+            sh = (replay_dir / f"{safe_run}.sh").resolve()
+            sh.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "",
+                        'REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
+                        'if [ -z "${REPO_ROOT}" ]; then',
+                        "  echo \"error: must run inside a git repo\" >&2",
+                        "  exit 2",
+                        "fi",
+                        "",
+                        f'code-assist task-verify --repo \"${{REPO_ROOT}}\" --task-id {task_id} --verify-profile {profile.name} --run-key replay-{safe_run}',
+                        "",
+                        f"# Replay metadata: {rp.name}",
+                        "",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            try:
+                os.chmod(sh, 0o755)
+            except Exception:
+                pass
+        except Exception:
+            replay_path = replay_path
 
         verdict = Verdict(
             task_id=task_id,
@@ -3228,6 +3352,8 @@ class VerificationRunner:
             gate_results=gate_results,
             primary_error=primary_error,
             log_refs=log_refs,
+            envcapsule_path=envcapsule_path,
+            replay_path=replay_path,
         )
         verdict_path = self.artifacts_dir / task_id / "verdict.json"
         verdict_path.parent.mkdir(parents=True, exist_ok=True)

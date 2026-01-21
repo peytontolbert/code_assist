@@ -14,6 +14,17 @@ List agents:
 code-assist agent-list
 ```
 
+### Built-in planners
+
+- `mock_planner`: deterministic planner (tests/demos)
+- `openai_compat_planner`: OpenAI-compatible planner
+
+List planners:
+
+```bash
+code-assist planner-list
+```
+
 ### HF local (`hf_local`)
 
 Install optional deps:
@@ -51,4 +62,12 @@ When no `--agent` is provided and the inbox is empty, the orchestrator:
 
 Agent call failures are recorded as `AGENT_ERROR` events (see `code-assist task-events ...`).
 
+### Plugins
+
+Agents and planners can be provided via entry points:
+
+- Work agents: `code_assist.work_agents`
+- Planner agents: `code_assist.plan_agents`
+
+Use `agent-list` / `planner-list` to see plugin sources.
 

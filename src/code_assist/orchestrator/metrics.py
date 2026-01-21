@@ -31,7 +31,13 @@ def compute_task_metrics(*, log: SQLiteEventLog, task_id: str) -> TaskMetrics:
     Best-effort metrics derived from the event log.
     """
     events = log.list_events(task_id)
-    attempts = 0
+    # Attempts is intended to reflect how many repair loop iterations happened.
+    # For DAG tasks, attempts may occur in multiple independent node scopes.
+    #
+    # We track the max attempt number per scope (task-level repair vs per-node repair)
+    # and then sum across scopes. This avoids double-counting multiple verification runs
+    # within a single attempt (e.g., multiple profiles) while still reflecting multi-node work.
+    attempts_by_scope: dict[str, int] = {}
     has_promoted = False
 
     gate_counts: dict[str, int] = defaultdict(int)
@@ -45,9 +51,16 @@ def compute_task_metrics(*, log: SQLiteEventLog, task_id: str) -> TaskMetrics:
             kind = p.get("kind")
             if kind in {"repair", "node_repair"}:
                 try:
-                    attempts = max(attempts, int(p.get("attempt") or 0))
+                    a = int(p.get("attempt") or 0)
                 except Exception:
-                    pass
+                    a = 0
+                scope = "task"
+                if kind == "node_repair":
+                    node_id = p.get("node_id")
+                    scope = f"node:{node_id}" if isinstance(node_id, str) and node_id else "node:unknown"
+                prev = int(attempts_by_scope.get(scope, 0))
+                if a > prev:
+                    attempts_by_scope[scope] = a
         if e.type == "GATE_RESULT":
             p = e.payload if isinstance(e.payload, dict) else {}
             gate = p.get("gate")
@@ -72,7 +85,7 @@ def compute_task_metrics(*, log: SQLiteEventLog, task_id: str) -> TaskMetrics:
 
     return TaskMetrics(
         task_id=task_id,
-        attempts=attempts,
+        attempts=int(sum(int(v) for v in attempts_by_scope.values())),
         gate_durations_ms=gate_durations_ms,
         has_promoted=has_promoted,
     )

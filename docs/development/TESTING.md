@@ -52,6 +52,9 @@ We use **subfolders**:
 - `tests/integration/`
 - `tests/e2e/`
 
+We also maintain a single **test catalog** at `tests/test_catalog.yml` that documents the
+supported test suites and how to run them.
+
 Run subsets by path:
 
 ```bash
@@ -64,5 +67,14 @@ We also support markers (`unit|integration|contract|e2e|slow`) for additional fi
 
 ```bash
 pytest -m "not slow"
+```
+
+### Listing/running suites from the catalog
+
+```bash
+python -m code_assist.testing.test_catalog list
+python -m code_assist.testing.test_catalog run unit
+python -m code_assist.testing.test_catalog run not-e2e
+python -m code_assist.testing.test_catalog run unit -- -x -vv
 ```
 

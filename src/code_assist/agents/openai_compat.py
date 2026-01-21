@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import hashlib
 import urllib.request
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from code_assist.agents.base import GeneratedProposal, WorkAgent
+from code_assist.agents.openai_compat_common import extract_chat_completions_content, extract_first_json_object
 from code_assist.orchestrator.models import Proposal
+from code_assist.orchestrator.patch_utils import normalize_patch_text
 from code_assist.orchestrator.budget import (
     assert_within_daily_budget,
     BudgetExceeded,
@@ -128,14 +130,8 @@ class OpenAICompatAgent(WorkAgent):
         return hashlib.sha256(p).hexdigest()[:16]
 
     def _extract_json(self, s: str) -> dict[str, Any]:
-        s = s.strip()
-        if s.startswith("{") and s.endswith("}"):
-            return json.loads(s)
-        # Try to salvage first JSON object in text.
-        m = re.search(r"\{[\s\S]*\}", s)
-        if not m:
-            raise ValueError("Model response did not contain a JSON object")
-        return json.loads(m.group(0))
+        # Kept for backward compatibility; delegate to shared robust extractor.
+        return extract_first_json_object(s)
 
     def _post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
@@ -148,8 +144,19 @@ class OpenAICompatAgent(WorkAgent):
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            # Provide body if present; OpenAI-compatible APIs often return JSON error payloads.
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
+            raise RuntimeError(f"OpenAI-compatible request failed: HTTP {e.code} {e.reason}. Body: {body[:1000]}") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"OpenAI-compatible request failed: {e}") from e
 
     def propose_fix(
         self,
@@ -205,12 +212,13 @@ class OpenAICompatAgent(WorkAgent):
                 record_spend(db_path=db_path, provider="openai_compat", model=self.config.model, input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost)
         except Exception:
             pass
-        content = resp["choices"][0]["message"]["content"]
+        content = extract_chat_completions_content(resp)
         obj = self._extract_json(content)
 
         patch = obj.get("patch")
         if not isinstance(patch, str) or "diff --git" not in patch:
             raise ValueError("Model JSON missing a valid unified diff under 'patch'")
+        patch = normalize_patch_text(patch)
 
         proposal = Proposal(
             task_id=task_id,

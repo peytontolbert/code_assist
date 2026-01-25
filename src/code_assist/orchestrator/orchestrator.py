@@ -522,6 +522,8 @@ class Orchestrator:
                                 "type": "spec_lint",
                                 "spec_lint": {
                                     "spec_dirs": ["spec"],
+                                    # Docs tasks are allowed to run even when no repo specs exist yet.
+                                    "missing_policy": "skip",
                                     # Avoid WAITING_HUMAN for docs upkeep; fail deterministically instead.
                                     "auto_questions": False,
                                     "blocking_questions": False,
@@ -536,6 +538,8 @@ class Orchestrator:
                                 "docs_as_tests": {
                                     "spec_dirs": ["spec"],
                                     "tags": ["ACCEPTANCE"],
+                                    # Docs tasks are allowed to run even when no ACCEPTANCE blocks exist yet.
+                                    "missing_policy": "skip",
                                     "language": "python",
                                     "out_dir": ".code_assist/oracle/docs_as_tests/generated",
                                 },
@@ -543,8 +547,22 @@ class Orchestrator:
                                 "timeout_seconds": 900,
                             },
                             # Optional hygiene (skipped if tool missing).
-                            {"name": "ruff", "cmd": ["ruff", "check", "."], "hard": True, "skip_if_missing": True},
-                            {"name": "format", "cmd": ["ruff", "format", "--check", "."], "hard": True, "skip_if_missing": True},
+                            {
+                                "name": "ruff",
+                                "cmd": ["ruff", "check", "."],
+                                "hard": True,
+                                "only_if_changed_globs": ["**/*.py", "**/*.pyi"],
+                                "skip_if_no_changed_match": True,
+                                "skip_if_missing": True,
+                            },
+                            {
+                                "name": "format",
+                                "cmd": ["ruff", "format", "--check", "."],
+                                "hard": True,
+                                "only_if_changed_globs": ["**/*.py", "**/*.pyi"],
+                                "skip_if_no_changed_match": True,
+                                "skip_if_missing": True,
+                            },
                         ],
                     },
                     indent=2,
@@ -566,6 +584,7 @@ class Orchestrator:
                                 "type": "spec_lint",
                                 "spec_lint": {
                                     "spec_dirs": ["spec"],
+                                    "missing_policy": "fail",
                                     "auto_questions": False,
                                     "blocking_questions": False,
                                 },
@@ -578,6 +597,7 @@ class Orchestrator:
                                 "docs_as_tests": {
                                     "spec_dirs": ["spec"],
                                     "tags": ["ACCEPTANCE"],
+                                    "missing_policy": "fail",
                                     "language": "python",
                                     "out_dir": ".code_assist/oracle/docs_as_tests/generated",
                                 },
@@ -585,8 +605,22 @@ class Orchestrator:
                                 "timeout_seconds": 900,
                             },
                             # general_strict gates (fast-first; optional tools are skipped if missing)
-                            {"name": "ruff", "cmd": ["ruff", "check", "."], "hard": True, "skip_if_missing": True},
-                            {"name": "format", "cmd": ["ruff", "format", "--check", "."], "hard": True, "skip_if_missing": True},
+                            {
+                                "name": "ruff",
+                                "cmd": ["ruff", "check", "."],
+                                "hard": True,
+                                "only_if_changed_globs": ["**/*.py", "**/*.pyi"],
+                                "skip_if_no_changed_match": True,
+                                "skip_if_missing": True,
+                            },
+                            {
+                                "name": "format",
+                                "cmd": ["ruff", "format", "--check", "."],
+                                "hard": True,
+                                "only_if_changed_globs": ["**/*.py", "**/*.pyi"],
+                                "skip_if_no_changed_match": True,
+                                "skip_if_missing": True,
+                            },
                             {"name": "mypy", "cmd": ["mypy", "."], "hard": False, "skip_if_missing": True},
                             {"name": "pytest", "cmd": ["pytest", "-q"], "hard": True},
                         ],

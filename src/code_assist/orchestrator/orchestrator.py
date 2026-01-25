@@ -6406,7 +6406,18 @@ class Orchestrator:
             verdict_status=baseline_verdict.status,
             context_pack=str(context_path0),
         )
-        if baseline_verdict.status == "PASS" and not act_on_pass:
+        # Important: if a proposal is already queued for this node, we should still attempt to
+        # apply it even when baseline passes. This enables deterministic/manual inbox-driven
+        # workflows (common for docs/chore tasks) without requiring --act-on-pass.
+        has_queued_proposal = False
+        try:
+            has_queued_proposal = (
+                self.inbox.next_proposal(task_id, is_consumed=self.log.is_proposal_consumed, prefix=prefix) is not None
+            )
+        except Exception:
+            has_queued_proposal = False
+
+        if baseline_verdict.status == "PASS" and (not act_on_pass) and (not has_queued_proposal):
             state.status = "DONE"
             state.last_verdict = baseline_verdict.model_dump(mode="json")
             state.completed_at = utc_now()

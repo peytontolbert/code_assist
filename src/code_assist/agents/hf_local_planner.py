@@ -76,6 +76,8 @@ class HFLocalPlannerAgent(PlanAgent):
             "- budget MUST include: max_repairs, candidates_per_attempt, agent, agent_params.\n"
             "- For bugfix/feature tasks: include allowed_prefixes per node to constrain edits.\n"
             "- Objectives must be concrete and scoped; avoid vague placeholders.\n"
+            "- depends_on MUST ONLY reference node_id values that exist in this plan.\n"
+            "- NEVER use literal placeholders like \"string\", \"node_id\", or \"...\" in the actual plan.\n"
             "\n"
             "JSON schema (TaskPlan v1):\n"
             "{\n"
@@ -83,19 +85,49 @@ class HFLocalPlannerAgent(PlanAgent):
             '  "task_id": "T-0001",\n'
             '  "nodes": [\n'
             "    {\n"
-            '      "node_id": "string",\n'
-            '      "title": "string",\n'
-            '      "objective": "string",\n'
-            '      "depends_on": ["node_id", "..."],\n'
-            '      "verify_profile": "default",\n'
-            '      "allowed_prefixes": ["src/", "tests/"],\n'
+            '      "node_id": "retrieve",\n'
+            '      "title": "Gather context",\n'
+            '      "objective": "Review signals and locate relevant code/docs",\n'
+            '      "depends_on": [],\n'
+            '      "verify_profile": "no_gates",\n'
+            '      "allowed_prefixes": [],\n'
             '      "budget": {\n'
-            '        "max_repairs": 5,\n'
+            '        "max_repairs": 0,\n'
             '        "candidates_per_attempt": 1,\n'
             '        "agent": null,\n'
             '        "agent_params": {}\n'
             "      },\n"
-            '      "acceptance_criteria": ["..."]\n'
+            '      "acceptance_criteria": ["Context gathered; ready to implement."]\n'
+            "    },\n"
+            "    {\n"
+            '      "node_id": "implement",\n'
+            '      "title": "Implement objective",\n'
+            '      "objective": "Make the requested changes",\n'
+            '      "depends_on": ["retrieve"],\n'
+            '      "verify_profile": "default",\n'
+            '      "allowed_prefixes": ["docs/", "README.md"],\n'
+            '      "budget": {\n'
+            '        "max_repairs": 3,\n'
+            '        "candidates_per_attempt": 1,\n'
+            '        "agent": null,\n'
+            '        "agent_params": {}\n'
+            "      },\n"
+            '      "acceptance_criteria": ["All verification gates pass for the chosen verify_profile."]\n'
+            "    },\n"
+            "    {\n"
+            '      "node_id": "finalize",\n'
+            '      "title": "Finalize",\n'
+            '      "objective": "Re-run verification and ensure clean state for promotion",\n'
+            '      "depends_on": ["implement"],\n'
+            '      "verify_profile": "default",\n'
+            '      "allowed_prefixes": [],\n'
+            '      "budget": {\n'
+            '        "max_repairs": 0,\n'
+            '        "candidates_per_attempt": 1,\n'
+            '        "agent": null,\n'
+            '        "agent_params": {}\n'
+            "      },\n"
+            '      "acceptance_criteria": ["No remaining failing gates."]\n'
             "    }\n"
             "  ],\n"
             '  "notes": ["..."]\n'

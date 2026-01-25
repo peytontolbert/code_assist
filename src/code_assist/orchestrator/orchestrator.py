@@ -2860,23 +2860,39 @@ class Orchestrator:
                     continue
 
             # Still failing after retries → block for human.
+            #
+            # Autonomy principle: planning is helpful but must not block execution.
+            # If the planner can't satisfy PlanLint after retries, fall back to the deterministic
+            # default plan (retrieve → implement → finalize) and proceed.
             self.log.append(
                 Event(
                     task_id=task_id,
-                    type="PLAN_BLOCKED",
-                    payload={"reason": "plan_lint_failed_after_retries", "retries": max_retries, "planner": planner},
+                    type="PLAN_FALLBACK",
+                    payload={
+                        "reason": "plan_lint_failed_after_retries",
+                        "retries": max_retries,
+                        "planner": planner,
+                        "last_errors": (last_res.errors if last_res is not None else []),
+                    },
                 )
             )
+            # Preserve any human questions as artifacts for later inspection, but don't block.
             if last_res is not None and last_res.questions:
                 qpath = self._write_artifact_json(
                     task_id=task_id,
                     relpath="oracle/human/plan_lint/questions.json",
                     obj={"questions": last_res.questions, "errors": last_res.errors, "warnings": last_res.warnings},
                 )
-                self.log.append(Event(task_id=task_id, type="ORACLE_BLOCKED", payload={"reason": "plan_lint", "artifact_path": str(qpath)}))
-                task.status = "WAITING_HUMAN"
-                self.log.upsert_task(task)
-            raise ValueError("PlanLint failed after retries")
+                self.log.append(Event(task_id=task_id, type="ORACLE_NOTE", payload={"reason": "plan_lint", "artifact_path": str(qpath)}))
+
+            fallback = self.ensure_plan(
+                task_id=task_id,
+                verify_profile=verify_profile,
+                max_repairs=max_repairs,
+                agent=None,
+                agent_params=None,
+            )
+            return fallback
 
     def _node_state_key(self, node_id: str) -> str:
         return f"{self.KV_NODE_PREFIX}{node_id}"

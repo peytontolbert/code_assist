@@ -40,7 +40,7 @@ This doc is intentionally concise and points you to the canonical code.
 
 Docs correctness is enforced via deterministic verification gates:
 
-- `spec_lint`: lints `docs/spec/**/*.md` for actionable `ACCEPTANCE:` / `INVARIANT:` blocks
+- `spec_lint`: lints `spec/**/*.md` for actionable `ACCEPTANCE:` / `INVARIANT:` blocks
 - `docs_as_tests`: compiles `ACCEPTANCE:` blocks into executable tests and runs them
 
 For docs-ish objectives, the orchestrator will automatically prefer the `docs_strict` verify profile (unless you explicitly pass a different `--verify-profile`).
@@ -49,15 +49,15 @@ For docs-ish objectives, the orchestrator will automatically prefer the `docs_st
 
 The orchestrator’s own “production-grade behavior” is enforced via an executable contract pack:
 
-- **Spec pack**: `docs/spec/production_contracts.md`
+- **Spec pack**: `spec/production_contracts.md`
   - Validates profile seeding (`general_strict`, `docs_strict`)
   - Validates deterministic default planning (retrieve/implement/finalize)
   - Validates DAG node event emission (`NODE_STARTED` / `NODE_FINISHED`)
 
 To enforce these continuously (recommended for CI), use the `contracts_strict` verify profile, which runs:
 
-- `spec_lint` on `docs/spec`
-- `docs_as_tests` on `docs/spec` (`ACCEPTANCE` blocks, Python)
+- `spec_lint` on `spec`
+- `docs_as_tests` on `spec` (`ACCEPTANCE` blocks, Python)
 - then the baseline `general_strict` gates
 
 ### Invariants and contracts

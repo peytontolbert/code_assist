@@ -91,3 +91,43 @@ def test_dashboard_add_project_then_list(tmp_path: Path) -> None:
     listed = client.get("/api/projects").json()["projects"]
     assert any(p["project_id"] == pid for p in listed)
 
+
+def test_dashboard_events_stream_once_yields_new_event(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from code_assist.ui.fastapi_dashboard import create_app
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    app = create_app(fs_root=tmp_path)
+    client = TestClient(app)
+    created = client.post("/api/projects", json={"path": str(repo)})
+    assert created.status_code == 200
+    pid = created.json()["project_id"]
+
+    # Create task without auto-running (keeps test fast/deterministic).
+    t = client.post(f"/api/project/{pid}/tasks", json={"objective": "hello", "task_type": "bugfix", "auto_run": False}).json()
+    task_id = t["task"]["task_id"]
+
+    # Append a message -> should be present in the event stream.
+    r = client.post(f"/api/project/{pid}/task/{task_id}/messages", json={"role": "user", "content": "ping"})
+    assert r.status_code == 200
+
+    # Fetch stream once and ensure we see the TASK_MESSAGE event.
+    with client.stream(
+        "GET",
+        f"/api/project/{pid}/task/{task_id}/events/stream",
+        params={"after_id": 0, "once": 1, "heartbeat_seconds": 2},
+    ) as s:
+        assert s.status_code == 200
+        buf = ""
+        # Read a bounded amount; once=1 should terminate quickly.
+        for chunk in s.iter_text(chunk_size=4096):
+            buf += chunk
+            if "event: event" in buf and "TASK_MESSAGE" in buf:
+                break
+        assert "event: event" in buf
+        assert "TASK_MESSAGE" in buf
+

@@ -14,7 +14,7 @@ from code_assist.retrieval.tokenize import token_counts
 
 INDEX_SCHEMA_VERSION = 1
 MEMORY_SCHEMA_VERSION = 1
-SKILL_SCHEMA_VERSION = 1
+SKILL_SCHEMA_VERSION = 2
 
 
 class SQLiteKnowledgeStore:
@@ -127,6 +127,9 @@ class SQLiteKnowledgeStore:
                   contract_json TEXT NOT NULL,
                   preconditions_json TEXT NOT NULL,
                   replay_json TEXT NOT NULL,
+                  template_json TEXT NOT NULL,
+                  regression_json TEXT NOT NULL,
+                  proof_json TEXT NOT NULL,
                   created_at TEXT NOT NULL
                 )
                 """
@@ -180,6 +183,20 @@ class SQLiteKnowledgeStore:
                 _add("label", "label TEXT")
                 _add("transfer_task_id", "transfer_task_id TEXT")
                 _add("run_key", "run_key TEXT")
+            except Exception:
+                pass
+
+            # Best-effort schema evolution for skill_artifacts as well.
+            try:
+                cols2 = [str(r[1]) for r in conn.execute("PRAGMA table_info(skill_artifacts)").fetchall()]
+                def _add2(col: str, decl: str) -> None:
+                    if col not in cols2:
+                        conn.execute(f"ALTER TABLE skill_artifacts ADD COLUMN {decl}")
+                        cols2.append(col)
+                # Defaults keep existing rows readable even if code assumes dict JSON.
+                _add2("template_json", "template_json TEXT NOT NULL DEFAULT '{}'")
+                _add2("regression_json", "regression_json TEXT NOT NULL DEFAULT '{}'")
+                _add2("proof_json", "proof_json TEXT NOT NULL DEFAULT '{}'")
             except Exception:
                 pass
 
@@ -319,6 +336,9 @@ class SQLiteKnowledgeStore:
         contract: dict[str, Any],
         preconditions: dict[str, Any],
         replay: dict[str, Any],
+        template: dict[str, Any] | None = None,
+        regression: dict[str, Any] | None = None,
+        proof: dict[str, Any] | None = None,
     ) -> None:
         """
         Store a "proof-carrying" skill artifact.
@@ -331,8 +351,9 @@ class SQLiteKnowledgeStore:
                 """
                 INSERT OR REPLACE INTO skill_artifacts
                   (id, task_type, objective, failure_text, query_tokens_json, patch_text,
-                   verifier_profile, verifier_summary_json, contract_json, preconditions_json, replay_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   verifier_profile, verifier_summary_json, contract_json, preconditions_json, replay_json,
+                   template_json, regression_json, proof_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(skill_id),
@@ -346,6 +367,9 @@ class SQLiteKnowledgeStore:
                     json.dumps(contract or {}, separators=(",", ":"), ensure_ascii=False),
                     json.dumps(preconditions or {}, separators=(",", ":"), ensure_ascii=False),
                     json.dumps(replay or {}, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(template or {}, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(regression or {}, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(proof or {}, separators=(",", ":"), ensure_ascii=False),
                     utc_now().isoformat(),
                 ),
             )
@@ -367,7 +391,8 @@ class SQLiteKnowledgeStore:
             rows = conn.execute(
                 """
                 SELECT id, objective, failure_text, query_tokens_json, patch_text, verifier_profile,
-                       verifier_summary_json, contract_json, preconditions_json, replay_json, created_at
+                       verifier_summary_json, contract_json, preconditions_json, replay_json,
+                       template_json, regression_json, proof_json, created_at
                 FROM skill_artifacts
                 WHERE task_type=?
                 ORDER BY created_at DESC
@@ -423,7 +448,10 @@ class SQLiteKnowledgeStore:
                     "contract": json.loads(r[7]) if r[7] else {},
                     "preconditions": json.loads(r[8]) if r[8] else {},
                     "replay": json.loads(r[9]) if r[9] else {},
-                    "created_at": r[10],
+                    "template": json.loads(r[10]) if r[10] else {},
+                    "regression": json.loads(r[11]) if r[11] else {},
+                    "proof": json.loads(r[12]) if r[12] else {},
+                    "created_at": r[13],
                 }
             )
         return out
@@ -433,7 +461,8 @@ class SQLiteKnowledgeStore:
             row = conn.execute(
                 """
                 SELECT id, task_type, objective, failure_text, patch_text, verifier_profile,
-                       verifier_summary_json, contract_json, preconditions_json, replay_json, created_at
+                       verifier_summary_json, contract_json, preconditions_json, replay_json,
+                       template_json, regression_json, proof_json, created_at
                 FROM skill_artifacts
                 WHERE id=?
                 """,
@@ -453,7 +482,10 @@ class SQLiteKnowledgeStore:
                 "contract": json.loads(row[7]) if row[7] else {},
                 "preconditions": json.loads(row[8]) if row[8] else {},
                 "replay": json.loads(row[9]) if row[9] else {},
-                "created_at": row[10],
+                "template": json.loads(row[10]) if row[10] else {},
+                "regression": json.loads(row[11]) if row[11] else {},
+                "proof": json.loads(row[12]) if row[12] else {},
+                "created_at": row[13],
             }
         except Exception:
             return None

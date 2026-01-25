@@ -44,7 +44,7 @@ def test_world_model_persisted_and_cached_by_head(tmp_path: Path) -> None:
 
     (repo / "src").mkdir(parents=True, exist_ok=True)
     (repo / "tests").mkdir(parents=True, exist_ok=True)
-    (repo / "docs/spec").mkdir(parents=True, exist_ok=True)
+    (repo / "spec").mkdir(parents=True, exist_ok=True)
     (repo / "docs/adr").mkdir(parents=True, exist_ok=True)
 
     (repo / "src/foo.py").write_text(
@@ -61,7 +61,7 @@ def test_world_model_persisted_and_cached_by_head(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (repo / "tests/test_basic.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
-    (repo / "docs/spec/example.md").write_text(
+    (repo / "spec/example.md").write_text(
         "\n".join(
             [
                 "ACCEPTANCE: a1",
@@ -87,6 +87,7 @@ def test_world_model_persisted_and_cached_by_head(tmp_path: Path) -> None:
     obj1 = json.loads(p1.read_text(encoding="utf-8"))
     wm1 = obj1.get("world_model")
     assert isinstance(wm1, dict)
+    assert int(wm1.get("version") or 0) >= 2
     assert str(((wm1.get("git") or {}).get("head") or "")).strip() == _head(repo)
     assert int(((wm1.get("tests") or {}).get("count") or 0)) >= 1
     specs1 = wm1.get("specs") or {}
@@ -94,6 +95,12 @@ def test_world_model_persisted_and_cached_by_head(tmp_path: Path) -> None:
     assert int(specs1.get("invariant_blocks") or 0) >= 1
     built1 = int(wm1.get("built_at_ms") or 0)
     assert built1 > 0
+
+    # Richer world model sections exist.
+    assert isinstance(wm1.get("repo_graph"), dict)
+    assert isinstance(wm1.get("dependency_graph"), dict)
+    assert isinstance(wm1.get("invariants_map"), dict)
+    assert isinstance(wm1.get("change_impact_map"), dict)
 
     # Second compile with unchanged HEAD should reuse stored world model (built_at_ms stable).
     p2 = orch.context.compile(task=task, verify_profile="default", failure_bundle=None, worktree=repo, out_name="cp2.json")
@@ -198,7 +205,7 @@ def test_world_model_builder_respects_caps(tmp_path: Path) -> None:
     (repo / "src/c.py").write_text("import os\n", encoding="utf-8")
     _commit_all(repo, "add python files")
 
-    b = WorldModelBuilder(max_python_files=2, max_import_edges=3, max_file_bytes=200_000)
+    b = WorldModelBuilder(max_python_files=2, max_import_edges=3, max_internal_edges=3, max_file_bytes=200_000)
     wm = b.build(worktree=repo)
     assert isinstance(wm, dict)
 
@@ -207,16 +214,16 @@ def test_world_model_builder_respects_caps(tmp_path: Path) -> None:
     assert int(py.get("import_edges_count") or 0) == 3
     edges = py.get("import_edges") or []
     assert isinstance(edges, list)
-    assert all(isinstance(e, list) and len(e) == 2 for e in edges)
-    assert all(str(e[0]).startswith("src/") for e in edges)
+    assert all(isinstance(e, dict) for e in edges)
+    assert all(str((e or {}).get("from") or "").startswith("src/") for e in edges)
 
 
 def test_world_model_builder_specs_truncation(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_git_repo(repo)
-    (repo / "docs/spec").mkdir(parents=True, exist_ok=True)
+    (repo / "spec").mkdir(parents=True, exist_ok=True)
 
-    (repo / "docs/spec/a.md").write_text(
+    (repo / "spec/a.md").write_text(
         "\n".join(
             [
                 "ACCEPTANCE: a1",
@@ -228,7 +235,7 @@ def test_world_model_builder_specs_truncation(tmp_path: Path) -> None:
         + "\n",
         encoding="utf-8",
     )
-    (repo / "docs/spec/b.md").write_text("\n".join([f"ACCEPTANCE: ax{i}" for i in range(10)]) + "\n", encoding="utf-8")
+    (repo / "spec/b.md").write_text("\n".join([f"ACCEPTANCE: ax{i}" for i in range(10)]) + "\n", encoding="utf-8")
     _commit_all(repo, "add specs")
 
     b = WorldModelBuilder(max_spec_files=1, max_spec_blocks=2, max_file_bytes=200_000)
@@ -258,6 +265,6 @@ def test_world_model_builder_skips_large_python_file_for_imports(tmp_path: Path)
     assert int(py.get("files_count") or 0) == 2
 
     edges = py.get("import_edges") or []
-    assert all(e[0] != "src/aaa_large.py" for e in edges)
-    assert any(e[0] == "src/z_small.py" for e in edges)
+    assert all(str((e or {}).get("from") or "") != "src/aaa_large.py" for e in edges)
+    assert any(str((e or {}).get("from") or "") == "src/z_small.py" for e in edges)
 

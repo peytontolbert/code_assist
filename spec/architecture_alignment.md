@@ -52,7 +52,7 @@ from pathlib import Path
 
 def test_architecture_doc_mentions_production_contracts_pack() -> None:
     doc = (Path(".") / "docs" / "architecture" / "ARCHITECTURE.md").read_text(encoding="utf-8")
-    assert "docs/spec/production_contracts.md" in doc
+    assert "spec/production_contracts.md" in doc
     assert "contracts_strict" in doc
 ```
 

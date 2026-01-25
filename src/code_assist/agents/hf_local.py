@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,9 @@ class HFLocalConfig:
     device: str | None = None  # "cpu" | "cuda" | "auto"
     max_new_tokens: int = 512
     temperature: float = 0.2
+    # Restrict which physical GPUs torch can see (e.g. "0,1"). If unset, defaults to
+    # CODE_ASSIST_CUDA_VISIBLE_DEVICES or "0,1".
+    cuda_visible_devices: str | None = None
 
 
 class HFLocalAgent(WorkAgent):
@@ -45,6 +49,9 @@ class HFLocalAgent(WorkAgent):
         # Prefer HF-specific temperature (the orchestrator base params also carry OpenAI's "temperature",
         # which may be 0.0 and is incompatible with sampling-based generation).
         temperature = float(params.get("hf_temperature") or params.get("temperature") or 0.2)
+        cuda_visible_devices = (
+            str(params.get("cuda_visible_devices") or params.get("hf_cuda_visible_devices") or "").strip() or None
+        )
         return cls(
             HFLocalConfig(
                 model_id=model_id,
@@ -53,8 +60,15 @@ class HFLocalAgent(WorkAgent):
                 device=device,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
+                cuda_visible_devices=cuda_visible_devices,
             )
         )
+
+    def _apply_cuda_visible_devices(self) -> None:
+        # Must be set before torch initializes CUDA to reliably take effect.
+        val = (self.config.cuda_visible_devices or os.environ.get("CODE_ASSIST_CUDA_VISIBLE_DEVICES") or "0,1").strip()
+        if val:
+            os.environ["CUDA_VISIBLE_DEVICES"] = val
 
     def _kernel_prompt(self) -> str:
         return (
@@ -90,11 +104,17 @@ class HFLocalAgent(WorkAgent):
         context_pack_path: Path,
         attempt: int,
     ) -> GeneratedProposal:
+        self._apply_cuda_visible_devices()
         try:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
         except Exception as e:
-            raise RuntimeError("hf_local requires optional deps: transformers + torch") from e
+            raise RuntimeError(
+                "hf_local requires optional deps: transformers + torch. "
+                "Install into your dedicated code-assist runtime env with "
+                "`python -m pip install -e '.[hf]'` (repo) or `python -m pip install 'code-assist[hf]'` (package). "
+                "For CUDA/GPU builds, install torch following PyTorch's instructions for your platform."
+            ) from e
 
         pack_text = Path(context_pack_path).read_text(encoding="utf-8")
         user = (

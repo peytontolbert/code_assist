@@ -1,6 +1,7 @@
 let selectedTaskId = null;
 let afterId = 0;
 let pollTimer = null;
+let eventSource = null;
 let selectedProjectId = null;
 let fsCurrentPath = '/data';
 let workspacePath = null; // absolute root path (repo or worktree)
@@ -563,12 +564,53 @@ function tryInitMonaco() {
 }
 
 async function api(path, opts) {
-  const res = await fetch(path, opts || {});
+  // Avoid any accidental caching of rapidly-changing endpoints (events/status).
+  const o = opts ? Object.assign({}, opts) : {};
+  if (!('cache' in o)) o.cache = 'no-store';
+  if (!('credentials' in o)) o.credentials = 'same-origin';
+  const res = await fetch(path, o);
   const txt = await res.text();
   let obj = null;
   try { obj = JSON.parse(txt); } catch(e) { obj = { raw: txt }; }
   if (!res.ok) throw new Error((obj && obj.detail) ? obj.detail : ('HTTP ' + res.status));
   return obj;
+}
+
+function stopEventStream() {
+  try {
+    if (eventSource) {
+      eventSource.close();
+    }
+  } catch (e) {}
+  eventSource = null;
+}
+
+function startEventStream() {
+  stopEventStream();
+  if (!selectedProjectId || !selectedTaskId) return;
+  // Prefer SSE when available (better reliability than timers in background tabs).
+  if (!window.EventSource) return;
+
+  const url = `/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(selectedTaskId)}/events/stream?after_id=${afterId}`;
+  try {
+    eventSource = new EventSource(url);
+  } catch (e) {
+    eventSource = null;
+    return;
+  }
+  eventSource.onmessage = (evt) => {
+    if (!evt || !evt.data) return;
+    try {
+      const ev = JSON.parse(evt.data);
+      _processEvents([ev]);
+    } catch (e) {
+      // ignore malformed messages
+    }
+  };
+  // If the connection errors repeatedly, keep the polling fallback running.
+  eventSource.onerror = () => {
+    // EventSource auto-reconnects; do nothing.
+  };
 }
 
 async function refreshStatus() {
@@ -804,6 +846,7 @@ function resetEvents() {
   chatSeenEventIds = new Set();
   const cm = el('chatMessages');
   if (cm) cm.innerHTML = '';
+  stopEventStream();
 }
 
 async function selectTask(taskId) {
@@ -822,9 +865,11 @@ async function selectTask(taskId) {
   await resolveWorkspaceRoot();
   await refreshWorkspace();
   await hydrateChatFromEvents();
+  // Start live updates: SSE when possible, polling as a safety net.
+  startEventStream();
   if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(pollEvents, 750);
-  await pollEvents();
+  pollTimer = setInterval(pollEvents, 1200);
+  await pollEvents(); // immediate fetch to reduce perceived latency
 }
 
 function _processEvents(items) {

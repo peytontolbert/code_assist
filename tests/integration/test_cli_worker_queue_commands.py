@@ -77,3 +77,23 @@ def test_cli_worker_enqueue_writes_queue_file(tmp_path: Path) -> None:
     assert qpath.read_text(encoding="utf-8").strip()
 
 
+def test_work_item_model_validate_is_backward_compatible() -> None:
+    # Older queue entries didn't include planner/auto_plan keys; ensure we can still load them.
+    from code_assist.orchestrator.worker_queue import WorkItem
+
+    legacy = {
+        "repo": "/tmp/repo",
+        "task_id": "T-0001",
+        "type": "task-run-dag",
+        "verify_profile": "default",
+        "target_branch": "main",
+        "max_repairs": 5,
+        "agent": None,
+        "act_on_pass": False,
+    }
+    item = WorkItem.model_validate(legacy)
+    assert item.task_id == "T-0001"
+    assert item.auto_plan is True
+    assert item.planner is None
+
+

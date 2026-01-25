@@ -45,16 +45,33 @@ def _iter_imports(py_text: str) -> list[str]:
                     out.append(str(a.name))
         elif isinstance(node, ast.ImportFrom):
             if node.module:
-                out.append(str(node.module))
+                # Include base module plus common "from X import Y" resolved candidates.
+                base = str(node.module)
+                out.append(base)
+                for a in list(node.names or []):
+                    nm = str(getattr(a, "name", "") or "").strip()
+                    if not nm or nm == "*":
+                        continue
+                    # Candidate module path: X.Y (helps resolve internal imports more accurately).
+                    out.append(f"{base}.{nm}")
     return out
 
 
-def _scan_spec_blocks(*, repo_root: Path, spec_dirs: list[str], max_files: int, max_blocks: int, max_bytes: int) -> dict[str, Any]:
+def _scan_spec_blocks(
+    *,
+    repo_root: Path,
+    spec_dirs: list[str],
+    max_files: int,
+    max_blocks: int,
+    max_bytes: int,
+    max_index_items: int,
+) -> dict[str, Any]:
     spec_files: list[str] = []
     blocks_total = 0
     acceptance = 0
     invariants = 0
     blocks_sample: list[dict[str, Any]] = []
+    blocks_index: dict[str, dict[str, Any]] = {}
 
     for d in spec_dirs:
         base = (repo_root / d).resolve()
@@ -81,7 +98,8 @@ def _scan_spec_blocks(*, repo_root: Path, spec_dirs: list[str], max_files: int, 
                 break
 
             txt = f.read_text(encoding="utf-8", errors="replace")
-            for ln in txt.splitlines():
+            lines = txt.splitlines()
+            for i, ln in enumerate(lines):
                 m = _SPEC_TAG_RE.match(ln)
                 if not m:
                     continue
@@ -94,6 +112,24 @@ def _scan_spec_blocks(*, repo_root: Path, spec_dirs: list[str], max_files: int, 
                     invariants += 1
                 if len(blocks_sample) < 25:
                     blocks_sample.append({"tag": tag, "id": bid, "file": rel})
+                if len(blocks_index) < max(0, int(max_index_items)) and bid not in blocks_index:
+                    # Grab a tiny, human-readable summary from the next few non-empty, non-fence lines.
+                    summary: list[str] = []
+                    for j in range(i + 1, min(i + 8, len(lines))):
+                        cand = (lines[j] or "").strip()
+                        if not cand:
+                            continue
+                        if cand.startswith("```"):
+                            continue
+                        summary.append(cand)
+                        if len(summary) >= 3:
+                            break
+                    blocks_index[bid] = {
+                        "tag": tag,
+                        "file": rel,
+                        "line": int(i + 1),
+                        "summary": " ".join(summary)[:240],
+                    }
                 if blocks_total >= max(0, int(max_blocks)):
                     break
             if blocks_total >= max(0, int(max_blocks)):
@@ -109,8 +145,90 @@ def _scan_spec_blocks(*, repo_root: Path, spec_dirs: list[str], max_files: int, 
         "acceptance_blocks": int(acceptance),
         "invariant_blocks": int(invariants),
         "blocks_sample": blocks_sample,
+        "blocks_index_count": int(len(blocks_index)),
+        "blocks_index": blocks_index,
         "truncated": bool(blocks_total >= max(0, int(max_blocks)) or len(spec_files) >= max(0, int(max_files))),
     }
+
+
+def _top_level_dir(p: str) -> str:
+    if not p:
+        return ""
+    if "/" not in p:
+        return "."
+    return p.split("/", 1)[0] or "."
+
+
+def _is_valid_module_seg(seg: str) -> bool:
+    if not seg or seg == ".":
+        return False
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", seg):
+        return False
+    return True
+
+
+def _discover_python_packages(*, root: Path, tracked: list[str], max_nodes: int) -> tuple[list[str], set[str]]:
+    """
+    Returns (package_dirs, package_dir_set) where package_dirs are repo-relative dirs that are python packages.
+    """
+    pkg_dirs: set[str] = set()
+    for rel in tracked:
+        if not rel.endswith("/__init__.py"):
+            continue
+        d = rel[: -len("/__init__.py")]
+        if not d:
+            continue
+        pkg_dirs.add(d)
+        if len(pkg_dirs) >= max(0, int(max_nodes)):
+            break
+    out = sorted(pkg_dirs)
+    return out, set(out)
+
+
+def _module_name_for_file(*, rel_py: str, package_dirs: set[str]) -> str | None:
+    """
+    Best-effort mapping from repo-relative python file path to an importable module name.
+    Heuristics:
+    - If under src/, drop src/
+    - Drop trailing __init__.py
+    - Convert path segments to dotted name if segments look like valid identifiers
+    """
+    if not rel_py.endswith(".py"):
+        return None
+    p = rel_py.replace("\\", "/")
+    if p.startswith("src/"):
+        p = p[len("src/") :]
+    if p.endswith("/__init__.py"):
+        p = p[: -len("/__init__.py")]
+    else:
+        p = p[: -len(".py")]
+    segs = [s for s in p.split("/") if s]
+    if not segs:
+        return None
+
+    # If the file is inside a package hierarchy, allow; otherwise still allow if path is identifier-ish.
+    # Validate all segs as module identifiers.
+    if not all(_is_valid_module_seg(s) for s in segs):
+        return None
+    mod = ".".join(segs)
+    return mod or None
+
+
+def _resolve_internal_module(import_name: str, module_to_file: dict[str, str]) -> str | None:
+    if not import_name:
+        return None
+    s = str(import_name).strip()
+    if not s:
+        return None
+    # Prefer longest match (handles candidates like "pkg.mod.symbol").
+    cur = s
+    while cur:
+        if cur in module_to_file:
+            return module_to_file[cur]
+        if "." not in cur:
+            break
+        cur = cur.rsplit(".", 1)[0]
+    return None
 
 
 @dataclass(frozen=True)
@@ -121,6 +239,11 @@ class WorldModelBuilder:
     max_test_files: int = 500
     max_spec_files: int = 200
     max_spec_blocks: int = 500
+    max_python_modules: int = 800
+    max_internal_edges: int = 5_000
+    max_repo_graph_nodes: int = 800
+    max_spec_index_items: int = 400
+    max_impact_items: int = 800
 
     def build(self, *, worktree: Path) -> dict[str, Any]:
         # Normalize to an absolute, resolved root for consistent relative-path calculations.
@@ -147,19 +270,46 @@ class WorldModelBuilder:
 
         test_files = sorted([p for p in tracked if _is_test_path(p)])[: max(0, int(self.max_test_files))]
 
-        spec_dirs = ["docs/spec", "spec"]
+        spec_dirs = ["spec"]
         specs = _scan_spec_blocks(
             repo_root=root,
             spec_dirs=spec_dirs,
             max_files=int(self.max_spec_files),
             max_blocks=int(self.max_spec_blocks),
             max_bytes=int(self.max_file_bytes),
+            max_index_items=int(self.max_spec_index_items),
         )
 
         py_files = sorted([p for p in tracked if p.endswith(".py") and not _is_test_path(p)])[: max(0, int(self.max_python_files))]
 
-        import_edges: list[list[str]] = []
-        seen_edges: set[tuple[str, str]] = set()
+        # --- Repo graph (lightweight, queryable) ---
+        top_dirs: dict[str, int] = {}
+        ext_counts: dict[str, int] = {}
+        for p in tracked[: max(0, int(self.max_repo_graph_nodes))]:
+            d = _top_level_dir(p)
+            top_dirs[d] = int(top_dirs.get(d, 0)) + 1
+            ext = ""
+            if "." in p.rsplit("/", 1)[-1]:
+                ext = "." + p.rsplit(".", 1)[-1].lower()
+            ext_counts[ext] = int(ext_counts.get(ext, 0)) + 1
+
+        pkg_dirs, pkg_dir_set = _discover_python_packages(root=root, tracked=tracked, max_nodes=int(self.max_repo_graph_nodes))
+        module_to_file: dict[str, str] = {}
+        file_to_module: dict[str, str] = {}
+        for rel in sorted([p for p in tracked if p.endswith(".py") and not _is_test_path(p)])[: max(0, int(self.max_python_modules))]:
+            mod = _module_name_for_file(rel_py=rel, package_dirs=pkg_dir_set)
+            if not mod:
+                continue
+            if mod not in module_to_file:
+                module_to_file[mod] = rel
+            if rel not in file_to_module:
+                file_to_module[rel] = mod
+
+        # --- Dependency graph (imports -> resolved internal edges) ---
+        import_edges: list[dict[str, Any]] = []
+        internal_edges: list[list[str]] = []
+        seen_import_edges: set[tuple[str, str]] = set()
+        seen_internal_edges: set[tuple[str, str]] = set()
         for rel in py_files:
             abs_p = (root / rel).resolve()
             try:
@@ -171,14 +321,72 @@ class WorldModelBuilder:
                 continue
             for mod in _iter_imports(txt):
                 key = (rel, mod)
-                if key in seen_edges:
+                if key in seen_import_edges:
                     continue
-                seen_edges.add(key)
-                import_edges.append([rel, mod])
+                seen_import_edges.add(key)
+                resolved = _resolve_internal_module(mod, module_to_file)
+                import_edges.append({"from": rel, "import": mod, "resolved_internal": resolved})
+                if resolved:
+                    ik = (rel, resolved)
+                    if ik not in seen_internal_edges:
+                        seen_internal_edges.add(ik)
+                        internal_edges.append([rel, resolved])
                 if len(import_edges) >= max(0, int(self.max_import_edges)):
                     break
             if len(import_edges) >= max(0, int(self.max_import_edges)):
                 break
+            if len(internal_edges) >= max(0, int(self.max_internal_edges)):
+                break
+
+        # Deterministic adjacency lists (bounded).
+        internal_deps: dict[str, list[str]] = {p: [] for p in py_files}
+        internal_rdeps: dict[str, list[str]] = {p: [] for p in py_files}
+        for a, b in internal_edges:
+            if a in internal_deps and len(internal_deps[a]) < 50:
+                internal_deps[a].append(b)
+            if b in internal_rdeps and len(internal_rdeps[b]) < 50:
+                internal_rdeps[b].append(a)
+        for k in list(internal_deps.keys()):
+            internal_deps[k] = sorted(set(internal_deps[k]))
+        for k in list(internal_rdeps.keys()):
+            internal_rdeps[k] = sorted(set(internal_rdeps[k]))
+
+        # --- Test map (tests -> internal deps) ---
+        test_imports: dict[str, list[str]] = {}
+        internal_to_tests: dict[str, list[str]] = {p: [] for p in py_files}
+        for t in test_files:
+            abs_t = (root / t).resolve()
+            try:
+                abs_t.relative_to(root)
+            except Exception:
+                continue
+            txt = _safe_read_text(abs_t, max_bytes=int(self.max_file_bytes))
+            if txt is None:
+                continue
+            deps: list[str] = []
+            for mod in _iter_imports(txt):
+                resolved = _resolve_internal_module(mod, module_to_file)
+                if resolved and resolved in internal_to_tests:
+                    deps.append(resolved)
+            deps = sorted(set(deps))[:200]
+            test_imports[t] = deps
+            for dep in deps:
+                if len(internal_to_tests.get(dep, [])) < 50:
+                    internal_to_tests[dep].append(t)
+        for k in list(internal_to_tests.keys()):
+            internal_to_tests[k] = sorted(set(internal_to_tests[k]))
+
+        # --- Change impact map (reverse deps + tests that cover) ---
+        impact: dict[str, Any] = {}
+        for rel in py_files[: max(0, int(self.max_impact_items))]:
+            rdeps = list(internal_rdeps.get(rel, []))
+            tests_cov = list(internal_to_tests.get(rel, []))
+            impact[rel] = {
+                "dependents_count": int(len(rdeps)),
+                "dependents_sample": rdeps[:10],
+                "tests_count": int(len(tests_cov)),
+                "tests_sample": tests_cov[:10],
+            }
 
         adr = None
         try:
@@ -191,7 +399,7 @@ class WorldModelBuilder:
             adr = None
 
         return {
-            "version": 1,
+            "version": 2,
             "built_at_ms": int(time.time() * 1000),
             "git": {"head": head, "dirty": bool(dirty)},
             "tracked_files_count": int(len(tracked)),
@@ -201,6 +409,36 @@ class WorldModelBuilder:
                 "files_count": int(len(py_files)),
                 "import_edges_count": int(len(import_edges)),
                 "import_edges": import_edges,
+                "modules_count": int(len(module_to_file)),
+                "module_to_file": module_to_file,
+            },
+            # Richer "world model" sections (as described in ASI.md).
+            "repo_graph": {
+                "top_level_dirs": {k: int(top_dirs[k]) for k in sorted(top_dirs.keys())},
+                "file_extensions": {k: int(ext_counts[k]) for k in sorted(ext_counts.keys())},
+                "python_package_dirs": pkg_dirs[: max(0, int(self.max_repo_graph_nodes))],
+            },
+            "dependency_graph": {
+                "internal_edges_count": int(len(internal_edges)),
+                "internal_edges": internal_edges[: max(0, int(self.max_internal_edges))],
+                "internal_deps": internal_deps,
+                "internal_reverse_deps": internal_rdeps,
+            },
+            "test_map": {
+                "tests_count": int(len(test_files)),
+                "test_to_internal_deps": test_imports,
+            },
+            "invariants_map": {
+                "specs": {
+                    "acceptance_blocks": int((specs or {}).get("acceptance_blocks") or 0),
+                    "invariant_blocks": int((specs or {}).get("invariant_blocks") or 0),
+                    "blocks_index_count": int((specs or {}).get("blocks_index_count") or 0),
+                    "blocks_index": (specs or {}).get("blocks_index") or {},
+                }
+            },
+            "change_impact_map": {
+                "python_files_covered": int(len(impact)),
+                "impact": impact,
             },
             "adr_rfc": adr,
         }

@@ -70,6 +70,7 @@ Then open `http://127.0.0.1:8787`. More details: `docs/reference/DASHBOARD.md`.
 - `docs/reference/CONFIG.md` (central config, `config.yml`)
 - `docs/reference/BUDGET.md` (daily budget + spend tracking)
 - `docs/reference/AGENTS.md` (OpenAI + local HF)
+- `docs/reference/SEARCH_SCHEDULER.md` (search/scheduler pipeline; action space; LVS; gaps vs `ASI.md`)
 - `docs/reference/CLI.md` (CLI reference)
 - `docs/reference/DASHBOARD.md` (optional FastAPI dashboard)
 - `docs/development/TESTING.md` (how to test + coverage)
@@ -78,7 +79,7 @@ Then open `http://127.0.0.1:8787`. More details: `docs/reference/DASHBOARD.md`.
 - `SECURITY.md` (security posture + disclosure)
 
 ## CLI (WIP)
-
+/data/code_assist
 ```bash
 code-assist init --repo /path/to/git/repo
 code-assist task-create --repo /path/to/git/repo --objective "Fix failing tests"
@@ -181,6 +182,22 @@ Show the effective config:
 
 ```bash
 code-assist config-show --repo /path/to/git/repo
+```
+
+### HF local agent: Python environment gotcha
+
+If you use the built-in `hf_local` agent, note that it imports `torch`/`transformers` **in the same Python environment that runs `code-assist`**.
+
+The verification runner may also create/reuse cached venvs under `.code_assist/venvs` (you’ll see this as `python_env_prepare` in events/logs), but those venvs are for running verification gates and do **not** supply dependencies to the `hf_local` agent.
+
+If you have `transformers` working in some other environment (e.g. a personal conda env) but `code-assist` logs `hf_local requires optional deps: transformers + torch`, install and run `code-assist` from a **dedicated** runtime env that has the HF deps (recommended), or from that same env.
+
+```bash
+python -m venv /opt/code_assist_runtime
+source /opt/code_assist_runtime/bin/activate
+python -m pip install -e '.[hf]'
+python -c "import torch, transformers; print(torch.__version__, transformers.__version__)"
+code-assist task-run --repo /path/to/git/repo --task-id T-0001 --agent hf_local
 ```
 
 

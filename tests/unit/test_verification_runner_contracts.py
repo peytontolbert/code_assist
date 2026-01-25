@@ -3,8 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import subprocess
 
-from code_assist.orchestrator.models import GateSpec, SandboxSpec, SetupSpec, SpecLintGateSpec, VerifyProfile
+from code_assist.orchestrator.models import GateSpec, SandboxSpec, SetupSpec, SpecLintGateSpec, DocsAsTestsGateSpec, VerifyProfile
 from code_assist.orchestrator.verification import VerificationRunner
 
 
@@ -63,9 +64,9 @@ def test_spec_lint_runs_before_setup_and_can_short_circuit(tmp_path: Path) -> No
     runner = VerificationRunner(artifacts)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "docs" / "spec").mkdir(parents=True, exist_ok=True)
+    (repo / "spec").mkdir(parents=True, exist_ok=True)
     # Has an INVARIANT block, but intentionally no markdown table => MISSING_EDGE_CASE_TABLE.
-    (repo / "docs" / "spec" / "x.md").write_text(
+    (repo / "spec" / "x.md").write_text(
         "\n".join(
             [
                 "# demo spec",
@@ -93,7 +94,7 @@ def test_spec_lint_runs_before_setup_and_can_short_circuit(tmp_path: Path) -> No
             GateSpec(
                 name="spec_lint",
                 type="spec_lint",
-                spec_lint=SpecLintGateSpec(spec_dirs=["docs/spec"], auto_questions=False, blocking_questions=False),
+                spec_lint=SpecLintGateSpec(spec_dirs=["spec"], auto_questions=False, blocking_questions=False),
                 hard=True,
             )
         ],
@@ -106,6 +107,75 @@ def test_spec_lint_runs_before_setup_and_can_short_circuit(tmp_path: Path) -> No
     assert not (repo / "setup_ran").exists()
 
 
+def test_docs_as_tests_can_skip_when_no_blocks(tmp_path: Path) -> None:
+    """
+    If no ACCEPTANCE/INVARIANT blocks exist under spec_dirs, docs_as_tests may be configured
+    to SKIP instead of running the test runner on an empty generated dir.
+    """
+    artifacts = tmp_path / "artifacts"
+    runner = VerificationRunner(artifacts)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("x", encoding="utf-8")
+
+    profile = VerifyProfile(
+        name="docs_as_tests_missing_ok",
+        sandbox=SandboxSpec(type="local"),
+        gates=[
+            GateSpec(
+                name="docs_as_tests",
+                type="docs_as_tests",
+                docs_as_tests=DocsAsTestsGateSpec(spec_dirs=["spec"], tags=["ACCEPTANCE"], language="python", missing_policy="skip"),
+                hard=True,
+            )
+        ],
+    )
+    verdict = runner.run(task_id="T-0001", profile=profile, cwd=repo, run_key="baseline")
+    assert verdict.status == "PASS"
+    assert verdict.gate_results and verdict.gate_results[0].status == "SKIP"
+
+
+def test_cmd_gate_can_skip_when_no_matching_changed_files(tmp_path: Path) -> None:
+    """
+    Repo-wide linters can be configured to SKIP when no relevant files changed in the worktree.
+    """
+    artifacts = tmp_path / "artifacts"
+    runner = VerificationRunner(artifacts)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("x", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo), check=True, capture_output=True, text=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True, text=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True, text=True)
+
+    profile = VerifyProfile(
+        name="cmd_skip_when_no_py_changes",
+        sandbox=SandboxSpec(type="local"),
+        gates=[
+            GateSpec(
+                name="lint",
+                cmd=["python", "-c", "import sys; sys.exit(2)"],
+                only_if_changed_globs=["**/*.py"],
+                skip_if_no_changed_match=True,
+                hard=True,
+            )
+        ],
+    )
+    verdict = runner.run(task_id="T-0001", profile=profile, cwd=repo, run_key="baseline")
+    assert verdict.status == "PASS"
+    assert verdict.gate_results and verdict.gate_results[0].status == "SKIP"
+
+    # Now introduce a python change; gate should run (and fail due to exit code 2).
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "x.py").write_text("print('hi')\n", encoding="utf-8")
+    verdict2 = runner.run(task_id="T-0002", profile=profile, cwd=repo, run_key="baseline")
+    assert verdict2.status == "FAIL"
+    assert verdict2.gate_results and verdict2.gate_results[0].status == "FAIL"
+
+
 def test_preflight_soft_failure_does_not_skip_setup(tmp_path: Path) -> None:
     """
     Regression test: preflight should only short-circuit the suite when the preflight gate is hard.
@@ -114,9 +184,9 @@ def test_preflight_soft_failure_does_not_skip_setup(tmp_path: Path) -> None:
     runner = VerificationRunner(artifacts)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "docs" / "spec").mkdir(parents=True, exist_ok=True)
+    (repo / "spec").mkdir(parents=True, exist_ok=True)
     # Intentionally fails MISSING_EDGE_CASE_TABLE.
-    (repo / "docs" / "spec" / "x.md").write_text(
+    (repo / "spec" / "x.md").write_text(
         "\n".join(
             [
                 "# demo spec",
@@ -144,7 +214,7 @@ def test_preflight_soft_failure_does_not_skip_setup(tmp_path: Path) -> None:
             GateSpec(
                 name="spec_lint",
                 type="spec_lint",
-                spec_lint=SpecLintGateSpec(spec_dirs=["docs/spec"], auto_questions=False, blocking_questions=False),
+                spec_lint=SpecLintGateSpec(spec_dirs=["spec"], auto_questions=False, blocking_questions=False),
                 hard=False,
             )
         ],

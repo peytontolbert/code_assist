@@ -61,6 +61,15 @@ def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResu
 
     node_ids = {n.node_id for n in plan.nodes}
 
+    # DAG integrity: all dependencies must refer to existing nodes and cannot be self-referential.
+    for n in plan.nodes:
+        nid = n.node_id
+        for dep in (n.depends_on or []):
+            if dep == nid:
+                err("self_dependency", "Node depends_on itself", node_id=nid)
+            elif dep not in node_ids:
+                err("unknown_dependency", f"Node depends_on references unknown node {dep!r}", node_id=nid)
+
     # Auto-generated plan contract detection: when we know the orchestrator created the plan,
     # enforce canonical node IDs (retrieve → implement → finalize).
     canonical_ids = {"retrieve", "implement", "finalize"}

@@ -133,7 +133,7 @@ class ContextPackCompiler:
             def _match(rel: str, g: str) -> bool:
                 """
                 pathlib's PurePath.match does NOT treat `**` like typical globstar in all cases
-                (e.g. 'docs/spec/**/*.md' does not match 'docs/spec/x.md').
+                (e.g. 'spec/**/*.md' does not match 'spec/x.md').
                 We support a practical subset by also trying a "collapsed" glob where '/**/' becomes '/'.
                 """
                 gg = (g or "").strip()
@@ -384,7 +384,7 @@ class ContextPackCompiler:
                 if dk.enabled:
                     dk_artifacts["errors"].append("domain_knowledge_failed")
 
-        # --- Orchestrator-generated docs/specs (AI-produced; not git-tracked) ---
+        # --- Orchestrator-generated specs (AI-produced; not git-tracked) ---
         od = self.orchestrator_docs
         orch_docs: dict[str, Any] = {
             "enabled": bool(getattr(od, "enabled", False)),
@@ -520,6 +520,11 @@ class ContextPackCompiler:
                             max_test_files=int(getattr(self.world_model, "max_test_files", 500)),
                             max_spec_files=int(getattr(self.world_model, "max_spec_files", 200)),
                             max_spec_blocks=int(getattr(self.world_model, "max_spec_blocks", 500)),
+                            max_python_modules=int(getattr(self.world_model, "max_python_modules", 800)),
+                            max_internal_edges=int(getattr(self.world_model, "max_internal_edges", 5000)),
+                            max_repo_graph_nodes=int(getattr(self.world_model, "max_repo_graph_nodes", 800)),
+                            max_spec_index_items=int(getattr(self.world_model, "max_spec_index_items", 400)),
+                            max_impact_items=int(getattr(self.world_model, "max_impact_items", 800)),
                         )
                         wm = b.build(worktree=worktree)
                         # Persist only if the built model still matches the clean HEAD we keyed on.
@@ -550,6 +555,11 @@ class ContextPackCompiler:
                         max_test_files=int(getattr(self.world_model, "max_test_files", 500)),
                         max_spec_files=int(getattr(self.world_model, "max_spec_files", 200)),
                         max_spec_blocks=int(getattr(self.world_model, "max_spec_blocks", 500)),
+                        max_python_modules=int(getattr(self.world_model, "max_python_modules", 800)),
+                        max_internal_edges=int(getattr(self.world_model, "max_internal_edges", 5000)),
+                        max_repo_graph_nodes=int(getattr(self.world_model, "max_repo_graph_nodes", 800)),
+                        max_spec_index_items=int(getattr(self.world_model, "max_spec_index_items", 400)),
+                        max_impact_items=int(getattr(self.world_model, "max_impact_items", 800)),
                     )
                     world_model_obj = b.build(worktree=worktree)
                 except Exception:

@@ -31,6 +31,7 @@ from code_assist.orchestrator.envcapsule import write_envcapsule
 from code_assist.orchestrator.policy import PolicyEngine, PolicyError
 from code_assist.orchestrator.regulatory_templates import load_regulatory_template
 from code_assist.orchestrator.redaction import redact_json, redact_text
+from code_assist.orchestrator.mutation import apply_mutation, enumerate_mutations
 
 
 class VerificationRunner:
@@ -355,6 +356,9 @@ class VerificationRunner:
                     spec_dirs = list(getattr(cfg, "spec_dirs", []) or [])
                     tags = list(getattr(cfg, "tags", []) or [])
                     language = str(getattr(cfg, "language", "python") or "python").strip().lower()
+                    missing_policy = str(getattr(cfg, "missing_policy", "fail") or "fail").strip().lower()
+                    if missing_policy not in {"fail", "skip"}:
+                        missing_policy = "fail"
                     rel_out = str(getattr(cfg, "out_dir", ".code_assist/oracle/docs_as_tests/generated") or ".code_assist/oracle/docs_as_tests/generated")
                     gen_dir = (cwd / rel_out).resolve()
 
@@ -383,6 +387,28 @@ class VerificationRunner:
                     compile_path = oracle_dir / "compile_result.json"
                     compile_path.write_text(json.dumps(redact_json(comp.model_dump()), indent=2), encoding="utf-8")
                     oracle_artifacts.append(str(compile_path))
+
+                    # Basic oracle-quality signals for generated tests (deterministic, best-effort).
+                    try:
+                        q = self._quality_from_generated_python(generated_files=list(comp.generated_files or []))
+                        qpath = oracle_dir / "quality.json"
+                        qpath.write_text(json.dumps(q, indent=2, ensure_ascii=False), encoding="utf-8")
+                        oracle_artifacts.append(str(qpath))
+                    except Exception:
+                        pass
+
+                    # If no blocks were found, optionally SKIP (treat as "missing specs") instead of
+                    # invoking the test runner on an empty directory (pytest would return exit code 5).
+                    if not (comp.generated_files or []) and missing_policy == "skip":
+                        log_path.write_text(
+                            redact_text(
+                                f"SKIPPED: no docs-as-tests blocks found under spec_dirs={spec_dirs} tags={tags} (missing_policy=skip)\n"
+                            ),
+                            encoding="utf-8",
+                        )
+                        results.append(GateResult(name=name, status="SKIP", return_code=127, duration_ms=0, log_path=str(log_path)))
+                        log_refs.append(str(log_path))
+                        continue
 
                     # Copy generated tests into artifacts for audit/export (best-effort).
                     copied_dir = oracle_dir / "generated_tests"
@@ -664,13 +690,17 @@ class VerificationRunner:
                     cfg = getattr(step, "spec_lint", None)
                     if cfg is None:
                         raise ValueError("spec_lint config missing")
-                    spec_dirs = list(getattr(cfg, "spec_dirs", []) or ["docs/spec", "spec"])
+                    spec_dirs = list(getattr(cfg, "spec_dirs", []) or ["spec"])
+                    missing_policy = str(getattr(cfg, "missing_policy", "fail") or "fail").strip().lower()
+                    if missing_policy not in {"fail", "skip"}:
+                        missing_policy = "fail"
                     cfg_dict = {
                         "auto_questions": bool(getattr(cfg, "auto_questions", True)),
                         "blocking_questions": bool(getattr(cfg, "blocking_questions", True)),
                         "require_edge_case_tables": bool(getattr(cfg, "require_edge_case_tables", True)),
                         "require_threat_model_for_networked": bool(getattr(cfg, "require_threat_model_for_networked", True)),
                         "vague_terms": list(getattr(cfg, "vague_terms", []) or []),
+                        "missing_policy": missing_policy,
                     }
 
                     spec_path = oracle_dir / "oracle_spec.json"
@@ -700,9 +730,44 @@ class VerificationRunner:
                         pass
 
                     duration_ms = int((time.time() - start) * 1000)
-                    status = "PASS" if bool(report.get("ok", False)) else "FAIL"
-                    rc = 0 if status == "PASS" else 1
-                    msg = f"spec_lint ok={report.get('ok')} errors={len(report.get('errors') or [])} warnings={len(report.get('warnings') or [])}"
+                    # Special handling: "missing specs" can be treated as SKIP (non-failing) if configured.
+                    # This is useful for repos that haven't adopted the spec/ convention yet, while still
+                    # keeping strict behavior available.
+                    stats = dict(report.get("stats") or {})
+                    spec_files = int(stats.get("spec_files") or 0)
+                    errors = list(report.get("errors") or [])
+                    is_missing_specs = (
+                        spec_files == 0
+                        and any(isinstance(e, dict) and str(e.get("rule_id") or "") == "EXPORTED_APIS_REQUIRE_SPECS" for e in errors)
+                    )
+                    if is_missing_specs and missing_policy == "skip":
+                        status = "SKIP"
+                        rc = 127
+                    else:
+                        status = "PASS" if bool(report.get("ok", False)) else "FAIL"
+                        rc = 0 if status == "PASS" else 1
+                    warnings = list(report.get("warnings") or [])
+                    msg = f"spec_lint ok={report.get('ok')} errors={len(errors)} warnings={len(warnings)}"
+                    # Make failures debuggable from the gate log (UI/CLI often surfaces only this file).
+                    # The full machine-readable report is always written to `report_path` above.
+                    detail_lines: list[str] = []
+                    if status == "SKIP" and is_missing_specs:
+                        detail_lines.append(f"SKIPPED: missing specs under spec_dirs={spec_dirs} (missing_policy=skip)")
+                    if errors:
+                        e0 = errors[0] if isinstance(errors[0], dict) else {"message": str(errors[0])}
+                        rid = str(e0.get("rule_id") or "SPEC_LINT")
+                        emsg = str(e0.get("message") or "").strip()
+                        f0 = str(e0.get("file") or "").strip()
+                        b0 = str(e0.get("block_id") or "").strip()
+                        parts = [f"first_error.rule_id={rid}"]
+                        if emsg:
+                            parts.append(f"first_error.message={emsg}")
+                        if f0:
+                            parts.append(f"first_error.file={f0}")
+                        if b0:
+                            parts.append(f"first_error.block_id={b0}")
+                        detail_lines.append(" / ".join(parts))
+                    detail_lines.append(f"report_path={report_path}")
 
                     run_obj = {"oracle_type": "spec_lint", "gate_name": name, "status": status, "duration_ms": duration_ms, "summary": msg}
                     run_path = oracle_dir / "oracle_run.json"
@@ -715,13 +780,16 @@ class VerificationRunner:
                     except Exception:
                         pass
 
-                    log_path.write_text(redact_text(msg + "\n"), encoding="utf-8")
+                    log_txt = msg + "\n"
+                    if detail_lines:
+                        log_txt += "\n".join(detail_lines) + "\n"
+                    log_path.write_text(redact_text(log_txt), encoding="utf-8")
                     results.append(GateResult(name=name, status=status, return_code=rc, duration_ms=duration_ms, log_path=str(log_path)))
                     log_refs.append(str(log_path))
                     if status == "FAIL":
                         failed.append(name)
                         if primary_error is None:
-                            primary_error = msg
+                            primary_error = detail_lines[0] if detail_lines else msg
                         if hard:
                             break
                     continue
@@ -744,7 +812,7 @@ class VerificationRunner:
                     cfg = getattr(step, "properties", None)
                     if cfg is None:
                         raise ValueError("properties config missing")
-                    spec_dirs = list(getattr(cfg, "spec_dirs", []) or ["docs/spec", "spec"])
+                    spec_dirs = list(getattr(cfg, "spec_dirs", []) or ["spec"])
                     rel_out = str(getattr(cfg, "out_dir", ".code_assist/oracle/properties/generated") or ".code_assist/oracle/properties/generated")
                     seed_env_var = str(getattr(cfg, "hypothesis_seed_env_var", "HYPOTHESIS_SEED") or "HYPOTHESIS_SEED")
                     gen_dir = (cwd / rel_out).resolve()
@@ -775,6 +843,15 @@ class VerificationRunner:
                     compile_path = oracle_dir / "compile_result.json"
                     compile_path.write_text(json.dumps(redact_json(comp.model_dump()), indent=2), encoding="utf-8")
                     oracle_artifacts.append(str(compile_path))
+
+                    # Basic oracle-quality signals for generated tests (deterministic, best-effort).
+                    try:
+                        q = self._quality_from_generated_python(generated_files=list(comp.generated_files or []))
+                        qpath = oracle_dir / "quality.json"
+                        qpath.write_text(json.dumps(q, indent=2, ensure_ascii=False), encoding="utf-8")
+                        oracle_artifacts.append(str(qpath))
+                    except Exception:
+                        pass
 
                     # Copy generated tests into artifacts for audit/regression promotion (best-effort).
                     copied_dir = oracle_dir / "generated_tests"
@@ -1297,6 +1374,187 @@ class VerificationRunner:
                         primary_error = f"fuzz failed: {e}"
                     if hard:
                         break
+                    continue
+
+            # Special gate type: mutation testing (python-only, deterministic).
+            if kind == "gate" and step_type == "mutation":
+                start = time.time()
+                oracle_dir = (self.artifacts_dir / task_id / "oracle" / "mutation" / name).resolve()
+                oracle_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    cfg = getattr(step, "mutation", None)
+                    if cfg is None:
+                        raise ValueError("mutation config missing")
+
+                    mcmd = list(getattr(cfg, "cmd", []) or [])
+                    if not mcmd:
+                        mcmd = ["pytest", "-q"]
+                    include_globs = list(getattr(cfg, "include_globs", []) or ["**/*.py"])
+                    exclude_globs = list(getattr(cfg, "exclude_globs", []) or ["tests/**", ".code_assist/**", "**/__pycache__/**"])
+                    changed_only = bool(getattr(cfg, "changed_files_only", True))
+                    max_mut = max(0, int(getattr(cfg, "max_mutations", 25) or 25))
+                    seed = int(getattr(cfg, "seed", 1337) or 1337)
+
+                    # Discover mutation targets.
+                    candidates: list[Path] = []
+                    if changed_only:
+                        try:
+                            proc = subprocess.run(["git", "diff", "--name-only"], cwd=str(cwd), capture_output=True, text=True)
+                            rels = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                            for rel in rels:
+                                p = (cwd / rel).resolve()
+                                if p.exists() and p.is_file() and p.suffix == ".py":
+                                    candidates.append(p)
+                        except Exception:
+                            candidates = []
+
+                    if not candidates:
+                        for g in include_globs:
+                            for p in cwd.glob(str(g)):
+                                if not p.is_file() or p.suffix != ".py":
+                                    continue
+                                sp = str(p.relative_to(cwd)).replace("\\", "/")
+                                excluded = False
+                                for ex in exclude_globs:
+                                    try:
+                                        if Path(sp).match(ex):
+                                            excluded = True
+                                            break
+                                    except Exception:
+                                        continue
+                                if excluded:
+                                    continue
+                                candidates.append(p.resolve())
+                        candidates = sorted(set(candidates), key=lambda x: str(x))[:200]
+
+                    muts = enumerate_mutations(paths=candidates, seed=seed, max_mutations=max_mut)
+                    if not muts:
+                        duration_ms = int((time.time() - start) * 1000)
+                        msg = "mutation: no mutation sites found (SKIP)"
+                        run_obj = {
+                            "oracle_type": "mutation",
+                            "gate_name": name,
+                            "status": "SKIP",
+                            "duration_ms": duration_ms,
+                            "summary": msg,
+                            "mutations_total": 0,
+                            "mutations_killed": 0,
+                            "mutations_survived": 0,
+                            "mutation_score": None,
+                        }
+                        run_path = oracle_dir / "oracle_run.json"
+                        run_path2 = oracle_dir / f"oracle_run.{safe_run}.json"
+                        run_path.write_text(json.dumps(redact_json(run_obj), indent=2), encoding="utf-8")
+                        try:
+                            run_path2.write_text(run_path.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                            oracle_artifacts.append(str(run_path2))
+                        except Exception:
+                            pass
+                        oracle_artifacts.append(str(run_path))
+                        log_path.write_text(redact_text(msg + "\n"), encoding="utf-8")
+                        results.append(GateResult(name=name, status="SKIP", return_code=0, duration_ms=duration_ms, log_path=str(log_path)))
+                        log_refs.append(str(log_path))
+                        continue
+
+                    # Cache originals.
+                    originals: dict[Path, str] = {}
+                    for m in muts:
+                        if m.path not in originals:
+                            try:
+                                originals[m.path] = m.path.read_text(encoding="utf-8", errors="replace")
+                            except Exception:
+                                originals[m.path] = ""
+
+                    killed = 0
+                    survived = 0
+                    total = 0
+                    log_lines: list[str] = []
+                    for m in muts:
+                        src = originals.get(m.path, "")
+                        new_src, ok_applied = apply_mutation(source=src, mutation=m)
+                        if not ok_applied or new_src == src:
+                            continue
+                        try:
+                            m.path.write_text(new_src, encoding="utf-8")
+                        except Exception:
+                            continue
+
+                        total += 1
+                        try:
+                            proc2 = self._run_cmd(cmd=mcmd, cwd=cwd, env=step_env, timeout_seconds=timeout_seconds, sandbox=sandbox)
+                            ok = proc2.returncode == 0
+                            if ok:
+                                survived += 1
+                                log_lines.append(f"SURVIVED {m.kind} {m.path}:{m.lineno}:{m.col} -> {m.replacement_src}")
+                            else:
+                                killed += 1
+                                log_lines.append(f"KILLED {m.kind} {m.path}:{m.lineno}:{m.col} -> {m.replacement_src}")
+                        except Exception as e:
+                            log_lines.append(f"ERROR {m.kind} {m.path}:{m.lineno}:{m.col} err={e}")
+                        finally:
+                            try:
+                                m.path.write_text(src, encoding="utf-8")
+                            except Exception:
+                                pass
+
+                    # Restore originals.
+                    for p, s in originals.items():
+                        try:
+                            p.write_text(s, encoding="utf-8")
+                        except Exception:
+                            pass
+
+                    duration_ms = int((time.time() - start) * 1000)
+                    score = (float(killed) / float(max(1, total))) if total > 0 else 0.0
+                    status = "PASS" if total > 0 else "SKIP"
+                    msg = f"mutation total={total} killed={killed} survived={survived} score={score:.2f}"
+                    log_path.write_text(redact_text("\n".join(log_lines) + ("\n" if log_lines else msg + "\n")), encoding="utf-8")
+
+                    run_obj = {
+                        "oracle_type": "mutation",
+                        "gate_name": name,
+                        "status": status,
+                        "duration_ms": duration_ms,
+                        "summary": msg,
+                        "cmd": list(mcmd),
+                        "mutations_total": int(total),
+                        "mutations_killed": int(killed),
+                        "mutations_survived": int(survived),
+                        "mutation_score": float(score) if total > 0 else None,
+                    }
+                    run_path = oracle_dir / "oracle_run.json"
+                    run_path2 = oracle_dir / f"oracle_run.{safe_run}.json"
+                    run_path.write_text(json.dumps(redact_json(run_obj), indent=2), encoding="utf-8")
+                    try:
+                        run_path2.write_text(run_path.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                        oracle_artifacts.append(str(run_path2))
+                    except Exception:
+                        pass
+                    oracle_artifacts.append(str(run_path))
+
+                    results.append(GateResult(name=name, status=status, return_code=0 if status == "PASS" else 0, duration_ms=duration_ms, log_path=str(log_path)))
+                    log_refs.append(str(log_path))
+                    continue
+                except Exception as e:
+                    # Mutation testing is best-effort by design; errors should not fail verification.
+                    duration_ms = int((time.time() - start) * 1000)
+                    msg = f"mutation: ERROR (SKIP) {e}"
+                    log_path.write_text(redact_text(msg + "\n"), encoding="utf-8")
+                    run_obj = {"oracle_type": "mutation", "gate_name": name, "status": "SKIP", "duration_ms": duration_ms, "summary": msg}
+                    try:
+                        run_path = oracle_dir / "oracle_run.json"
+                        run_path2 = oracle_dir / f"oracle_run.{safe_run}.json"
+                        run_path.write_text(json.dumps(redact_json(run_obj), indent=2), encoding="utf-8")
+                        try:
+                            run_path2.write_text(run_path.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                            oracle_artifacts.append(str(run_path2))
+                        except Exception:
+                            pass
+                        oracle_artifacts.append(str(run_path))
+                    except Exception:
+                        pass
+                    results.append(GateResult(name=name, status="SKIP", return_code=2, duration_ms=duration_ms, log_path=str(log_path)))
+                    log_refs.append(str(log_path))
                     continue
 
             # Special gate type: perf
@@ -2821,6 +3079,58 @@ class VerificationRunner:
                     break
                 continue
 
+            # Optional: conditionally run cmd gates only when matching files changed in this worktree.
+            # This avoids blocking docs-only tasks on repo-wide linters (e.g. ruff) when there is
+            # pre-existing lint debt in unrelated files.
+            only_globs = list(getattr(step, "only_if_changed_globs", []) or [])
+            skip_if_no_match = bool(getattr(step, "skip_if_no_changed_match", False))
+            if only_globs and skip_if_no_match:
+                changed: list[str] = []
+                try:
+                    p1 = subprocess.run(["git", "diff", "--name-only"], cwd=str(cwd), capture_output=True, text=True)
+                    p2 = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(cwd), capture_output=True, text=True)
+                    for ln in (p1.stdout or "").splitlines() + (p2.stdout or "").splitlines():
+                        s = (ln or "").strip()
+                        if s:
+                            changed.append(s.replace("\\", "/"))
+                    # Include untracked files (new files) so gates can run when new matching files are introduced.
+                    # `git diff --name-only` does not include untracked paths.
+                    p3 = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=str(cwd), capture_output=True, text=True)
+                    for ln in (p3.stdout or "").splitlines():
+                        s = (ln or "").strip()
+                        if s:
+                            changed.append(s.replace("\\", "/"))
+                except Exception:
+                    changed = []
+
+                matched = False
+                for rel in changed:
+                    try:
+                        if any(Path(rel).match(g) for g in only_globs):
+                            matched = True
+                            break
+                    except Exception:
+                        continue
+
+                if not matched:
+                    log_path.write_text(
+                        redact_text(
+                            f"$ {' '.join(cmd)}\n\nSKIPPED: no changed files matched only_if_changed_globs={only_globs} (changed={len(changed)})\n"
+                        ),
+                        encoding="utf-8",
+                    )
+                    results.append(
+                        GateResult(
+                            name=name,
+                            status="SKIP",
+                            return_code=127,
+                            duration_ms=0,
+                            log_path=str(log_path),
+                        )
+                    )
+                    log_refs.append(str(log_path))
+                    continue
+
             start = time.time()
             try:
                 # Production ergonomics: many repos rely on importing local packages/modules without
@@ -3160,6 +3470,52 @@ class VerificationRunner:
                     break
 
         return results, failed, log_refs, primary_error
+
+    def _quality_from_generated_python(self, *, generated_files: list[str]) -> dict[str, object]:
+        """
+        Deterministic, cheap quality analyzer for generated python tests (docs_as_tests/properties).
+
+        We do not attempt deep semantic understanding; this is a guardrail metric to detect
+        obviously-weak oracles (e.g., lots of `assert True` or grep-based "tests").
+        """
+        import ast
+
+        total_files = 0
+        total_asserts = 0
+        trivial_asserts = 0
+        grep_based_checks = 0
+
+        for gf in list(generated_files or []):
+            p = Path(gf)
+            if not p.exists() or not p.is_file() or p.suffix != ".py":
+                continue
+            total_files += 1
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            # grep-based checks are a common weak pattern in auto-drafted contracts.
+            if "git','grep" in txt.replace(" ", "") or "git\",\"grep" in txt.replace(" ", ""):
+                grep_based_checks += 1
+            try:
+                tree = ast.parse(txt)
+            except Exception:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    total_asserts += 1
+                    if isinstance(node.test, ast.Constant) and node.test.value in {True, False}:
+                        trivial_asserts += 1
+                if isinstance(node, ast.Raise):
+                    exc = getattr(node, "exc", None)
+                    if isinstance(exc, ast.Call):
+                        fn = getattr(exc, "func", None)
+                        if isinstance(fn, ast.Name) and fn.id == "AssertionError":
+                            total_asserts += 1
+
+        return {
+            "total_files": int(total_files),
+            "total_asserts": int(total_asserts),
+            "trivial_asserts": int(trivial_asserts),
+            "grep_based_checks": int(grep_based_checks),
+        }
 
     def run(
         self,

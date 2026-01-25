@@ -36,12 +36,12 @@ def test_feature_task_blocks_without_contract_when_baseline_passes(tmp_path: Pat
     task = orch.create_task(objective="Add a new endpoint for widgets", task_type="feature")
     verdict = orch.run_task(task_id=task.task_id, verify_profile="default", target_branch="main", max_repairs=0, act_on_pass=True, promote_mode="pr")
     assert verdict.status == "FAIL"
-    # A1 upgrade: instead of blocking on missing verifier tags, we auto-draft a verifiable contract in docs/spec.
+    # A1 upgrade: instead of blocking on missing verifier tags, we auto-draft a verifiable contract in spec.
     # The draft includes a failing acceptance test, so baseline cannot incorrectly PASS without implementation.
     assert "objective_docs_as_tests" in list(verdict.failed_gates or [])
     # Contract is materialized into the task worktree.
     worktree = repo / ".code_assist" / "worktrees" / task.task_id
-    spec = (worktree / "docs" / "spec" / "objective_contract.md")
+    spec = (worktree / "spec" / "objective_contract.md")
     assert spec.exists()
     txt = spec.read_text(encoding="utf-8", errors="replace")
     assert "ACCEPTANCE: a1" in txt

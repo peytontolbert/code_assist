@@ -138,8 +138,8 @@ class DashboardState:
 
 def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
     try:
-        from fastapi import FastAPI, HTTPException
-        from fastapi.responses import HTMLResponse, Response
+        from fastapi import FastAPI, HTTPException, Request
+        from fastapi.responses import HTMLResponse, Response, StreamingResponse
     except Exception as e:  # pragma: no cover
         raise RuntimeError("FastAPI dashboard requires: pip install 'code-assist[ui]'") from e
 
@@ -147,6 +147,8 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
     # (With `from __future__ import annotations`, return types become forward refs like "Response".)
     globals()["Response"] = Response
     globals()["HTMLResponse"] = HTMLResponse
+    globals()["StreamingResponse"] = StreamingResponse
+    globals()["Request"] = Request
 
     state = DashboardState()
     if repo is not None:
@@ -767,6 +769,78 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
         out = [{"event_id": eid, "ts": ev.ts.isoformat(), "type": ev.type, "payload": ev.payload} for (eid, ev) in events]
         return {"events": out}
 
+    @app.get("/api/project/{project_id}/task/{task_id}/events/stream")
+    def task_events_stream(
+        request: Request,
+        project_id: str,
+        task_id: str,
+        after_id: int = 0,
+        heartbeat_seconds: float = 15.0,
+        once: bool = False,
+    ) -> StreamingResponse:
+        """
+        Server-Sent Events (SSE) stream of task events.
+
+        - Uses `id: <event_id>` so EventSource reconnects resume via Last-Event-ID.
+        - `once=1` is a test/helper mode: flush current events and return.
+        """
+        ps = state.get_project(project_id)
+
+        # Prefer Last-Event-ID on reconnect (EventSource), but allow explicit after_id too.
+        last = str(request.headers.get("last-event-id") or "").strip()
+        try:
+            last_id = int(last) if last else 0
+        except Exception:
+            last_id = 0
+        cursor = max(int(after_id or 0), int(last_id or 0))
+
+        hb = float(heartbeat_seconds or 15.0)
+        hb = float(max(2.0, min(120.0, hb)))
+
+        def gen():
+            nonlocal cursor
+            last_hb = time.time()
+            try:
+                while True:
+                    # Drain available events.
+                    items = ps.orch.log.list_events_since(task_id, after_id=int(cursor), limit=500)
+                    if items:
+                        for eid, ev in items:
+                            cursor = max(int(cursor), int(eid))
+                            payload = {
+                                "event_id": int(eid),
+                                "ts": ev.ts.isoformat(),
+                                "type": ev.type,
+                                "payload": ev.payload,
+                            }
+                            yield f"id: {int(eid)}\n"
+                            yield "event: event\n"
+                            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        last_hb = time.time()
+                    else:
+                        now = time.time()
+                        if now - last_hb >= hb:
+                            # Keep-alive comment so proxies/browsers don't time out idle connections.
+                            yield ": heartbeat\n\n"
+                            last_hb = now
+                        if once:
+                            return
+                        time.sleep(0.25)
+            except GeneratorExit:
+                return
+            except Exception:
+                # Best-effort: end the stream on unexpected errors.
+                return
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store, max-age=0",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.post("/api/project/{project_id}/queue")
     def enqueue(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         ps = state.get_project(project_id)
@@ -774,7 +848,29 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
         if not task_id:
             raise HTTPException(status_code=400, detail="task_id_required")
         typ = str(payload.get("type") or "task-run")
-        item = WorkItem(repo=str(ps.repo), task_id=task_id, type=typ, verify_profile="default", target_branch="main", max_repairs=5, agent=None)  # type: ignore[arg-type]
+        verify_profile = str(payload.get("verify_profile") or "default")
+        target_branch = str(payload.get("target_branch") or "main")
+        max_repairs = int(payload.get("max_repairs") or 5)
+        agent = (str(payload.get("agent")) if payload.get("agent") is not None else None)
+        act_on_pass = bool(payload.get("act_on_pass") or False)
+        auto_plan = bool(payload.get("auto_plan") if payload.get("auto_plan") is not None else True)
+        planner = (str(payload.get("planner")) if payload.get("planner") is not None else None)
+        planner_params = payload.get("planner_params")
+        if not isinstance(planner_params, dict):
+            planner_params = None
+        item = WorkItem(
+            repo=str(ps.repo),
+            task_id=task_id,
+            type=typ,  # type: ignore[arg-type]
+            verify_profile=verify_profile,
+            target_branch=target_branch,
+            max_repairs=max_repairs,
+            agent=agent,
+            act_on_pass=act_on_pass,
+            auto_plan=auto_plan,
+            planner=planner,
+            planner_params=planner_params,  # type: ignore[arg-type]
+        )
         ps.queue.enqueue(item)
         return {"enqueued": item.model_dump(), "queue_path": str(ps.queue.path)}
 
@@ -795,6 +891,11 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
                     target_branch=item.target_branch,
                     max_repairs=item.max_repairs,
                     agent=item.agent,
+                    act_on_pass=item.act_on_pass,
+                    auto_plan=bool(getattr(item, "auto_plan", True)),
+                    planner=getattr(item, "planner", None),
+                    planner_params=getattr(item, "planner_params", None),
+                    promote_mode="pr",
                 )
             else:
                 v = orch2.run_task(
@@ -803,6 +904,8 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
                     target_branch=item.target_branch,
                     max_repairs=item.max_repairs,
                     agent=item.agent,
+                    act_on_pass=item.act_on_pass,
+                    promote_mode="pr",
                 )
             return {"ran": True, "item": item.model_dump(), "verdict": v.model_dump(mode="json")}
 

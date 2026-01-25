@@ -46,6 +46,12 @@ class GateSpec(BaseModel):
     name: str
     # For custom gate types, cmd may be empty and constructed by the runner.
     cmd: list[str] = Field(default_factory=list)
+    # Optional: only run this gate when the current git diff includes files matching these globs.
+    # Useful for repo-wide linters (e.g. ruff) that would otherwise block docs-only tasks when the
+    # repo has pre-existing lint debt.
+    only_if_changed_globs: list[str] = Field(default_factory=list)
+    # If true and `only_if_changed_globs` is set, SKIP the gate when no changed files match.
+    skip_if_no_changed_match: bool = False
     # Extensible gate types (default preserves existing JSON profiles).
     type: Literal[
         "cmd",
@@ -56,6 +62,7 @@ class GateSpec(BaseModel):
         "differential_traces",
         "spec_lint",
         "canary",
+        "mutation",
         "rollback_evidence",
         "contract_tests",
         "chaos",
@@ -75,6 +82,7 @@ class GateSpec(BaseModel):
     differential_traces: Optional["DifferentialTracesGateSpec"] = None
     spec_lint: Optional["SpecLintGateSpec"] = None
     canary: Optional["CanaryGateSpec"] = None
+    mutation: Optional["MutationGateSpec"] = None
     rollback_evidence: Optional["RollbackEvidenceGateSpec"] = None
     contract_tests: Optional["ContractTestsGateSpec"] = None
     chaos: Optional["ChaosGateSpec"] = None
@@ -207,13 +215,17 @@ class OracleRun(BaseModel):
 
 class DocsAsTestsGateSpec(BaseModel):
     # Where to look for markdown specs relative to repo root.
-    spec_dirs: list[str] = Field(default_factory=lambda: ["docs/spec", "spec"])
+    spec_dirs: list[str] = Field(default_factory=lambda: ["spec"])
     # Tags to extract; blocks start at lines like "ACCEPTANCE: <id>".
     tags: list[Literal["ACCEPTANCE", "INVARIANT"]] = Field(default_factory=lambda: ["ACCEPTANCE", "INVARIANT"])
     # Which language snippets to compile/run (Go intentionally not supported yet).
     language: Literal["python", "javascript"] = "python"
     # Where to write generated tests inside the worktree.
     out_dir: str = ".code_assist/oracle/docs_as_tests/generated"
+    # How to handle "missing specs" (e.g., no blocks found under spec_dirs/tags):
+    # - "fail": run as normal (may fail if no tests exist)
+    # - "skip": treat as non-blocking missing precondition (maps to GateResult.status == "SKIP")
+    missing_policy: Literal["fail", "skip"] = "fail"
 
 
 class GoldenTracesGateSpec(BaseModel):
@@ -229,8 +241,8 @@ class GoldenTracesGateSpec(BaseModel):
 
 
 class PropertiesGateSpec(BaseModel):
-    # Reuse the docs/spec convention but default to INVARIANT blocks only.
-    spec_dirs: list[str] = Field(default_factory=lambda: ["docs/spec", "spec"])
+    # Reuse the spec convention but default to INVARIANT blocks only.
+    spec_dirs: list[str] = Field(default_factory=lambda: ["spec"])
     # Where to write generated tests inside the worktree.
     out_dir: str = ".code_assist/oracle/properties/generated"
     # Optional hypothesis seed env var; if set in environment, we persist it in oracle_run.
@@ -279,6 +291,27 @@ class CanaryGateSpec(BaseModel):
     allow_missing_metrics: bool = False
 
 
+class MutationGateSpec(BaseModel):
+    """
+    Mutation testing gate (python-only, deterministic, time-bounded).
+
+    The runner mutates a bounded set of python source files and checks whether the test suite
+    (or configured command) detects the mutations. This produces a mutation score:
+      killed / total
+    """
+
+    # Command to run for each mutation. Defaults to pytest -q when omitted.
+    cmd: list[str] = Field(default_factory=list)
+    # Limit mutation targets.
+    include_globs: list[str] = Field(default_factory=lambda: ["**/*.py"])
+    exclude_globs: list[str] = Field(default_factory=lambda: ["tests/**", ".code_assist/**", "**/__pycache__/**"])
+    # If true, try to only mutate files that changed in the current worktree (git diff).
+    changed_files_only: bool = True
+    # Bounds
+    max_mutations: int = 25
+    seed: int = 1337
+
+
 class RollbackEvidenceGateSpec(BaseModel):
     """
     Rollback evidence gate:
@@ -323,7 +356,7 @@ class SpecLintGateSpec(BaseModel):
     Writes a report + structured questions to feed into the human oracle loop.
     """
 
-    spec_dirs: list[str] = Field(default_factory=lambda: ["docs/spec", "spec"])
+    spec_dirs: list[str] = Field(default_factory=lambda: ["spec"])
     # If true, generate structured questions for each error (written as artifacts).
     auto_questions: bool = True
     # If true, mark generated questions as blocking.
@@ -334,6 +367,10 @@ class SpecLintGateSpec(BaseModel):
     require_threat_model_for_networked: bool = True
     # Vague terms that should be tied to measurable metrics.
     vague_terms: list[str] = Field(default_factory=lambda: ["fast", "secure", "scalable", "reliable", "robust", "efficient"])
+    # How to handle "missing specs" (e.g., no markdown files under spec_dirs):
+    # - "fail": treat as a hard spec lint failure (default, strict mode)
+    # - "skip": treat as non-blocking missing precondition (maps to GateResult.status == "SKIP")
+    missing_policy: Literal["fail", "skip"] = "fail"
 
 
 class FlakeControlSpec(BaseModel):

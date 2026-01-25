@@ -26,9 +26,9 @@ class RepoRetriever:
         """
         Match git-tracked, POSIX-style relative paths against glob patterns.
 
-        Uses PurePosixPath.match() so patterns like `docs/spec/**/*.md` match both:
-        - docs/spec/math.md
-        - docs/spec/v1/math.md
+        Uses PurePosixPath.match() so patterns like `spec/**/*.md` match both:
+        - spec/math.md
+        - spec/v1/math.md
         """
         p = PurePosixPath(path)
         for g in globs:

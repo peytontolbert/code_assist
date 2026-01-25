@@ -63,4 +63,15 @@ def test_skill_transfer_records_run(tmp_path: Path) -> None:
     assert runs, "expected at least one transfer run"
     assert runs[0]["verdict_status"] in {"PASS", "FAIL", "SKIP"}
 
+    # Matrix run should also record runs (and accept sandbox overrides even when only using local).
+    m = orch.run_skill_transfer_matrix(
+        skill_id=skill_id,
+        target_branch="main",
+        verify_profiles=["general_strict"],
+        sandbox_variants=["local"],
+        force=True,
+    )
+    assert m["skill_id"] == skill_id
+    assert m["overall_status"] in {"PASS", "FAIL", "SKIP", "MIXED"}
+
 

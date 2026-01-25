@@ -53,7 +53,7 @@ def test_stuckness_flake_streak_trigger() -> None:
 
 def test_is_evidence_patch() -> None:
     assert is_evidence_patch(["tests/test_x.py"]) is True
-    assert is_evidence_patch(["docs/spec/thing.md"]) is True
+    assert is_evidence_patch(["spec/thing.md"]) is True
     assert is_evidence_patch(["src/main.py"]) is False
 
 

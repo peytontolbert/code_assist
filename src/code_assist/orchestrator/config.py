@@ -63,7 +63,7 @@ class DomainKnowledgeSettings(BaseModel):
         ]
     )
     # Small set of "pinned" docs included regardless of retrieval score.
-    always_include_globs: list[str] = Field(default_factory=lambda: ["docs/spec/**/*.md", "spec/**/*.md", "README.md"])
+    always_include_globs: list[str] = Field(default_factory=lambda: ["spec/**/*.md", "spec/**/*.md", "README.md"])
     tracked_only: bool = True
     include_dependency_manifests: bool = True
     # Hard caps to keep context packs (and thus prompts) bounded.
@@ -75,7 +75,7 @@ class DomainKnowledgeSettings(BaseModel):
 
 class OrchestratorDocsSettings(BaseModel):
     """
-    Orchestrator-generated (AI-produced) docs/specs.
+    Orchestrator-generated (AI-produced) specs.
 
     These live under `.code_assist/` (not git-tracked) and are intended to help the orchestrator/agents
     stay grounded in *self-produced* knowledge without confusing it with repo-authored docs.
@@ -106,6 +106,12 @@ class WorldModelSettings(BaseModel):
     max_test_files: int = 500
     max_spec_files: int = 200
     max_spec_blocks: int = 500
+    # Richer v2 world model bounds.
+    max_python_modules: int = 800
+    max_internal_edges: int = 5_000
+    max_repo_graph_nodes: int = 800
+    max_spec_index_items: int = 400
+    max_impact_items: int = 800
 
 
 class PlanningSearchSettings(BaseModel):
@@ -152,6 +158,40 @@ class OracleCoverageBudgetSettings(BaseModel):
     # Optional placeholder for future coverage threshold enforcement (not all repos provide coverage tooling).
     coverage_threshold: float | None = None
     critical_module_globs: list[str] = Field(default_factory=list)
+
+
+class OracleResolutionSettings(BaseModel):
+    """
+    Oracle Resolution (A1): policies for making objectives verifiable and for capturing
+    structured "what's missing?" questions when oracles are too weak.
+    """
+
+    enabled: bool = True
+    # Which task types should auto-draft a failing objective contract when one is not provided.
+    # Default preserves current behavior (feature tasks only).
+    draft_contract_for_task_types: list[str] = Field(default_factory=lambda: ["feature"])
+    # Additionally draft a contract when act_on_pass is used (baseline PASS but we still want to change behavior).
+    draft_contract_when_act_on_pass: bool = True
+
+
+class OracleStrengthSettings(BaseModel):
+    """
+    Oracle strength thresholds (beyond "gates passed"):
+    - mutation testing score (when mutation gate runs)
+    - generated-test quality signals (trivial asserts, grep-based tests)
+    - overfit-risk heuristics (weak oracles + risky changes)
+    """
+
+    enabled: bool = True
+    # If set, downgrade PASS->FAIL when mutation score is below this threshold (0..1).
+    minimum_mutation_score: float | None = None
+    # If set, downgrade PASS->FAIL when generated acceptance tests are too trivial.
+    max_trivial_assert_ratio: float | None = None
+    # If set, downgrade PASS->FAIL when overfit risk exceeds this value (0..1).
+    maximum_overfit_risk: float | None = None
+    # When act_on_pass, require at least one strong oracle signal beyond baseline gates
+    # (acceptance/invariant/traces/fuzz/canary/mutation). Default is best-effort (no enforcement).
+    require_strong_oracle_when_act_on_pass: bool = False
 
 
 class DualControlSettings(BaseModel):
@@ -226,6 +266,8 @@ class CodeAssistConfig(BaseModel):
     planning_search: PlanningSearchSettings = Field(default_factory=PlanningSearchSettings)
     oracle_confidence: OracleConfidenceSettings = Field(default_factory=OracleConfidenceSettings)
     oracle_coverage: OracleCoverageBudgetSettings = Field(default_factory=OracleCoverageBudgetSettings)
+    oracle_resolution: OracleResolutionSettings = Field(default_factory=OracleResolutionSettings)
+    oracle_strength: OracleStrengthSettings = Field(default_factory=OracleStrengthSettings)
     dual_control: DualControlSettings = Field(default_factory=DualControlSettings)
     lvs: LearningValueSchedulerSettings = Field(default_factory=LearningValueSchedulerSettings)
     stuckness: StucknessGuardrailSettings = Field(default_factory=StucknessGuardrailSettings)

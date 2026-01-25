@@ -41,7 +41,7 @@ def is_evidence_patch(touched_paths: list[str]) -> bool:
         p = str(p)
         if p.startswith("tests/"):
             return True
-        if p.startswith("docs/spec/") or p.startswith("spec/"):
+        if p.startswith("spec/") or p.startswith("spec/"):
             return True
         if p.endswith(".md") and (p.startswith("docs/") or p.startswith("spec/")):
             return True

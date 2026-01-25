@@ -30,7 +30,7 @@ def test_properties_gate_state_machine_spec_compiles_and_runs(tmp_path: Path) ->
 
     # Simple state machine: x starts at 0, inc updates x, invariant x>=0.
     _write(
-        repo / "docs" / "spec" / "stateful.md",
+        repo / "spec" / "stateful.md",
         "INVARIANT: counter_state\n\n"
         "```state_machine\n"
         "name: Counter\n"
@@ -62,7 +62,7 @@ def test_properties_gate_state_machine_spec_compiles_and_runs(tmp_path: Path) ->
             GateSpec(
                 name="properties",
                 type="properties",
-                properties=PropertiesGateSpec(spec_dirs=["docs/spec"], out_dir=".code_assist/oracle/properties/generated"),
+                properties=PropertiesGateSpec(spec_dirs=["spec"], out_dir=".code_assist/oracle/properties/generated"),
                 hard=True,
                 timeout_seconds=120,
             )

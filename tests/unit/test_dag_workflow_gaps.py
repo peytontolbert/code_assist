@@ -78,9 +78,9 @@ def test_run_task_dag_docsish_agent_prevalidation_rejects_non_docs_patch(git_rep
     docs-only guardrail for docs-ish objectives, even when baseline is failing.
     """
     repo = git_repo
-    (repo / "docs" / "spec").mkdir(parents=True, exist_ok=True)
+    (repo / "spec").mkdir(parents=True, exist_ok=True)
     # Has INVARIANT block but no markdown table -> SpecLint fails hard; triggers repair loop.
-    (repo / "docs" / "spec" / "x.md").write_text(
+    (repo / "spec" / "x.md").write_text(
         "\n".join(
             [
                 "# demo spec",
@@ -99,7 +99,7 @@ def test_run_task_dag_docsish_agent_prevalidation_rejects_non_docs_patch(git_rep
     (repo / "src").mkdir(parents=True, exist_ok=True)
     (repo / "src" / "demo.py").write_text("def demo() -> str:\n    return 'ok'\n", encoding="utf-8")
     _run(["git", "add", "-A"], repo)
-    _run(["git", "commit", "-m", "add docs/spec + src demo"], repo)
+    _run(["git", "commit", "-m", "add spec + src demo"], repo)
 
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()

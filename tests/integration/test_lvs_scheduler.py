@@ -57,9 +57,9 @@ def test_lvs_prioritizes_docs_as_tests_when_acceptance_coverage_required(tmp_pat
     repo = tmp_path / "repo"
     repo.mkdir()
     # Minimal docs-as-tests spec with one ACCEPTANCE block.
-    docs = repo / "docs" / "spec"
-    docs.mkdir(parents=True, exist_ok=True)
-    (docs / "a.md").write_text(
+    specs = repo / "spec"
+    specs.mkdir(parents=True, exist_ok=True)
+    (specs / "a.md").write_text(
         "\n".join(
             [
                 "# Spec",
@@ -88,7 +88,7 @@ def test_lvs_prioritizes_docs_as_tests_when_acceptance_coverage_required(tmp_pat
                 name="docs",
                 type="docs_as_tests",
                 cmd=[],
-                docs_as_tests=DocsAsTestsGateSpec(spec_dirs=["docs/spec"], tags=["ACCEPTANCE"], language="python", out_dir=".code_assist/oracle/docs_as_tests/generated"),
+                docs_as_tests=DocsAsTestsGateSpec(spec_dirs=["spec"], tags=["ACCEPTANCE"], language="python", out_dir=".code_assist/oracle/docs_as_tests/generated"),
                 timeout_seconds=60,
             ),
         ],

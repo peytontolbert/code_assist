@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -12,7 +14,7 @@ from rich import print as rich_print
 from code_assist.agents.registry import AgentRegistry
 from code_assist.agents.planner_registry import PlannerRegistry
 from code_assist.orchestrator.orchestrator import Orchestrator
-from code_assist.orchestrator.models import Event, TaskPlan
+from code_assist.orchestrator.models import Event, SandboxSpec, TaskPlan
 from code_assist.orchestrator.metrics import compute_repo_metrics, compute_task_metrics
 from code_assist.orchestrator.retention import prune_artifacts
 from code_assist.orchestrator.venv_retention import prune_venvs
@@ -35,6 +37,55 @@ def _echo_json(obj: object, *, indent: int | None = 2, ensure_ascii: bool = Fals
     Important: rich's print can wrap long lines, which corrupts JSON output (breaking CLI consumers/tests).
     """
     typer.echo(json.dumps(obj, indent=indent, ensure_ascii=ensure_ascii))
+
+
+def _python_can_import(python_exe: str, modules: list[str], *, timeout_seconds: float = 12.0) -> bool:
+    """
+    Best-effort probe used to select a background runner interpreter for optional-dep agents.
+    Avoids getting stuck in long model loads; only checks imports.
+    """
+    if not python_exe:
+        return False
+    try:
+        cmd = [python_exe, "-c", "import " + ", ".join(modules)]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_seconds)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def _pick_background_python(*, agent: str, planner: str) -> str:
+    """
+    Pick an interpreter for detached runs.
+
+    Motivation: users may have `code-assist` installed into a lightweight env (no torch),
+    but want background runs to use `hf_local`/`hf_local_planner` which require torch+transformers.
+    """
+    requested = (os.environ.get("CODE_ASSIST_RUNNER_PYTHON") or "").strip()
+    if requested:
+        return requested
+
+    # Default: current interpreter.
+    candidates: list[str] = [sys.executable]
+
+    # Heuristic: if running under conda base, check for a sibling env `envs/ai/bin/python`.
+    try:
+        root = Path(sys.executable).resolve().parents[1]  # e.g. ~/miniconda3
+        ai = (root / "envs" / "ai" / "bin" / "python").resolve()
+        if ai.exists():
+            candidates.insert(0, str(ai))
+    except Exception:
+        pass
+
+    need_hf = (agent or "").strip() == "hf_local" or (planner or "").strip() == "hf_local_planner"
+    if not need_hf:
+        return candidates[0]
+
+    for py in candidates:
+        # transformers/torch import is the real requirement for hf_local stacks.
+        if _python_can_import(py, ["torch", "transformers"]):
+            return py
+    return candidates[0]
 
 
 @app.command()
@@ -64,10 +115,105 @@ def task_create(
     repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
     objective: str = typer.Option(..., help="High-level objective for the task"),
     task_type: str = typer.Option("bugfix", help="Task type key (bugfix/refactor/migration/...)"),
+    run: bool = typer.Option(
+        True,
+        "--run/--no-run",
+        help="If enabled, start running immediately after creation (DAG runner). Use --no-run to only create.",
+    ),
+    wait: bool = typer.Option(
+        False,
+        "--wait/--no-wait",
+        help="If running, wait for completion (prints verdict). Default: --no-wait (spawn background run and return immediately).",
+    ),
+    agent: str = typer.Option("hf_local", help="Work agent for generation (hf_local|openai_compat|mock)"),
+    planner: str = typer.Option("hf_local_planner", help="Planner agent for DAG planning (hf_local_planner|openai_compat_planner|mock_planner)"),
+    auto_plan: bool = typer.Option(True, "--auto-plan/--no-auto-plan", help="If no stored plan exists, call planner before default plan."),
+    act_on_pass: bool = typer.Option(
+        True,
+        "--act-on-pass/--no-act-on-pass",
+        help="If baseline verification passes, still call the agent (recommended for docs/chore tasks).",
+    ),
+    promote_mode: str = typer.Option(
+        "pr",
+        help="On PASS, how to promote changes: pr (write PR instructions + branch) | merge (merge to target branch). Default: pr.",
+    ),
 ) -> None:
     orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
     task = orch.create_task(objective=objective, task_type=task_type)
-    _echo_json(task.model_dump(mode="json"))
+    out: dict[str, object] = {"task": task.model_dump(mode="json")}
+    if run:
+        if wait:
+            verdict = orch.run_task_dag(
+                task_id=task.task_id,
+                verify_profile="default",
+                target_branch="main",
+                max_repairs=5,
+                agent=(agent.strip() if agent else None),
+                act_on_pass=bool(act_on_pass),
+                auto_plan=bool(auto_plan),
+                planner=(planner.strip() if planner else None),
+                planner_params=None,
+                promote_mode=str(promote_mode or "pr"),
+            )
+            out["verdict"] = verdict.model_dump(mode="json")
+            # Refresh task after run so CLI output reflects terminal status.
+            try:
+                t2 = orch.log.get_task(task.task_id)
+                if t2 is not None:
+                    out["task"] = t2.model_dump(mode="json")
+            except Exception:
+                pass
+        else:
+            # Spawn a detached run so the console isn't "stuck" on long local HF inference.
+            import subprocess
+            import sys
+            import os
+
+            # Write logs into the task artifacts dir so UI/ops can inspect.
+            log_dir = (orch.paths.artifacts_dir / task.task_id).resolve()
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / "run_background.log"
+            runner_py = _pick_background_python(agent=str(agent or ""), planner=str(planner or ""))
+            cmd = [
+                runner_py,
+                "-m",
+                "code_assist.cli",
+                "task-run-dag",
+                "--repo",
+                str(repo),
+                "--task-id",
+                task.task_id,
+                "--agent",
+                (agent.strip() if agent else "hf_local"),
+                "--planner",
+                (planner.strip() if planner else "hf_local_planner"),
+                "--verify-profile",
+                "default",
+                "--target-branch",
+                "main",
+                "--max-repairs",
+                "5",
+                "--auto-plan" if bool(auto_plan) else "--no-auto-plan",
+                "--act-on-pass" if bool(act_on_pass) else "",
+                "--promote-mode",
+                str(promote_mode or "pr"),
+            ]
+            cmd = [c for c in cmd if c]
+            with log_path.open("a", encoding="utf-8") as f:
+                env = os.environ.copy()
+                # Prefer the 24GB GPUs (0,1) by default; can be overridden via CODE_ASSIST_CUDA_VISIBLE_DEVICES.
+                env["CUDA_VISIBLE_DEVICES"] = str(env.get("CODE_ASSIST_CUDA_VISIBLE_DEVICES") or "0,1")
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(repo),
+                    stdout=f,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+            out["background"] = {"pid": int(proc.pid), "log_path": str(log_path), "cmd": cmd}
+    _echo_json(out)
 
 
 @app.command("task-list")
@@ -145,6 +291,21 @@ def skill_transfer(
         "--matrix-profile",
         help="Repeat to run a transfer matrix across verify profiles: --matrix-profile general_strict --matrix-profile python_strict",
     ),
+    sandbox: Optional[str] = typer.Option(
+        None,
+        "--sandbox",
+        help='Override sandbox for this transfer run (local|docker|docker:<image>, e.g. "docker:python:3.12-slim")',
+    ),
+    matrix_sandbox: list[str] = typer.Option(
+        [],
+        "--matrix-sandbox",
+        help='Repeat to run a transfer matrix across sandboxes: --matrix-sandbox local --matrix-sandbox "docker:python:3.12-slim"',
+    ),
+    use_skill_regression: bool = typer.Option(
+        False,
+        "--use-skill-regression",
+        help="Run the skill's stored regression suite (transfer_profiles x transfer_sandboxes) instead of an ad-hoc profile/sandbox selection.",
+    ),
     force: bool = typer.Option(False, "--force", help="Run even if stored preconditions mismatch"),
 ) -> None:
     """
@@ -152,10 +313,51 @@ def skill_transfer(
     """
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
-    if matrix_profile:
-        res = orch.run_skill_transfer_matrix(skill_id=skill_id, target_branch=target_branch, verify_profiles=matrix_profile, force=force)
+
+    def _parse_sandbox_variant(raw: str | None) -> SandboxSpec | None:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        if s == "local":
+            return SandboxSpec(type="local")
+        if s == "docker":
+            return SandboxSpec(type="docker")
+        if s.startswith("docker:"):
+            img = s.split(":", 1)[1].strip()
+            sb = SandboxSpec(type="docker")
+            if img:
+                sb.image = img
+            return sb
+        return SandboxSpec(type="local")
+
+    if use_skill_regression and not (matrix_profile or matrix_sandbox or verify_profile or sandbox):
+        res = orch.run_skill_regression(skill_id=skill_id, target_branch=target_branch, force=force)
+    elif matrix_profile or matrix_sandbox:
+        # Default profile for matrix runs: explicit verify_profile > skill's verifier_profile > general_strict.
+        profiles = list(matrix_profile)
+        if not profiles:
+            base = verify_profile
+            if not base:
+                if orch.knowledge is None:
+                    raise typer.Exit(code=2)
+                sk = orch.knowledge.get_skill_artifact(skill_id=skill_id)
+                base = str((sk or {}).get("verifier_profile") or "").strip() if isinstance(sk, dict) else ""
+            profiles = [base or "general_strict"]
+        res = orch.run_skill_transfer_matrix(
+            skill_id=skill_id,
+            target_branch=target_branch,
+            verify_profiles=profiles,
+            force=force,
+            sandbox_variants=list(matrix_sandbox) if matrix_sandbox else None,
+        )
     else:
-        res = orch.run_skill_transfer(skill_id=skill_id, target_branch=target_branch, verify_profile=verify_profile, force=force)
+        res = orch.run_skill_transfer(
+            skill_id=skill_id,
+            target_branch=target_branch,
+            verify_profile=verify_profile,
+            force=force,
+            sandbox_override=_parse_sandbox_variant(sandbox),
+        )
     _echo_json(res, ensure_ascii=False)
 
 
@@ -530,7 +732,7 @@ def task_run(
         help="If baseline verification passes, still call an agent to attempt accomplishing the objective (useful for docs/chore tasks).",
     ),
     export_artifacts_dir: Optional[Path] = typer.Option(None, help="Optional directory to export task artifacts (CI-friendly)"),
-    promote_mode: str = typer.Option("merge", help="Promotion mode: merge|pr"),
+    promote_mode: str = typer.Option("pr", help="Promotion mode: merge|pr (default: pr; merge requires explicit approval)"),
 ) -> None:
     orch = Orchestrator.for_repo(repo)
     params: dict[str, str] = {}
@@ -615,13 +817,42 @@ def planner_list() -> None:
     _echo_json([p.__dict__ for p in reg.list()])
 
 
+@app.command("doctor")
+def doctor() -> None:
+    """
+    Print local runtime/environment info useful for debugging agent dependency issues.
+
+    This is intentionally lightweight and does not mutate anything.
+    """
+    info: dict[str, object] = {
+        "python_executable": sys.executable,
+        "python_version": sys.version.split()[0],
+        "in_conda": bool("CONDA_PREFIX" in os.environ),
+        "conda_prefix": os.environ.get("CONDA_PREFIX"),
+    }
+    # Best-effort dependency probes.
+    try:
+        import torch  # type: ignore
+
+        info["torch"] = {"ok": True, "version": getattr(torch, "__version__", None), "cuda_available": bool(torch.cuda.is_available())}  # type: ignore[attr-defined]
+    except Exception as e:
+        info["torch"] = {"ok": False, "error": str(e)}
+    try:
+        import transformers  # type: ignore
+
+        info["transformers"] = {"ok": True, "version": getattr(transformers, "__version__", None)}
+    except Exception as e:
+        info["transformers"] = {"ok": False, "error": str(e)}
+    _echo_json(info)
+
+
 @app.command("task-plan")
 def task_plan(
     repo: Path = typer.Option(..., exists=True, file_okay=False, dir_okay=True),
     task_id: str = typer.Option(...),
     verify_profile: str = typer.Option("default", help="Default verification profile for plan nodes"),
     max_repairs: int = typer.Option(5, help="Default max repair budget per node"),
-    planner: str = typer.Option("mock_planner", help="Planner agent name (mock_planner|openai_compat_planner)"),
+    planner: str = typer.Option("mock_planner", help="Planner agent name (mock_planner|openai_compat_planner|hf_local_planner)"),
     planner_param: Optional[list[str]] = typer.Option(None, help="Planner param(s) as key=value (repeatable)"),
     plan_path: Optional[Path] = typer.Option(None, exists=True, help="Optional JSON plan file to load instead of calling a planner agent"),
     lint_plan: bool = typer.Option(True, help="If true, run PlanLint before storing the plan"),
@@ -671,15 +902,22 @@ def task_run_dag(
     verify_profile: str = typer.Option("default", help="Final verification profile (also used by default plans)"),
     target_branch: str = typer.Option("main", help="Branch to promote into on success"),
     max_repairs: int = typer.Option(5, help="Default max repairs for a default plan (and for planners that use it)"),
-    agent: Optional[str] = typer.Option(None, help="Optional work agent to generate proposals (mock|openai_compat)"),
+    agent: Optional[str] = typer.Option(None, help="Optional work agent to generate proposals (mock|openai_compat|hf_local)"),
     agent_param: Optional[list[str]] = typer.Option(None, help="Agent param override(s) as key=value (repeatable)."),
+    auto_plan: bool = typer.Option(
+        True,
+        "--auto-plan/--no-auto-plan",
+        help="If no stored plan exists, try calling a planner (OpenAI or hf_local_planner) before falling back to the deterministic default plan.",
+    ),
+    planner: Optional[str] = typer.Option(None, help="Planner agent name (mock_planner|openai_compat_planner|hf_local_planner)"),
+    planner_param: Optional[list[str]] = typer.Option(None, help="Planner param override(s) as key=value (repeatable)."),
     act_on_pass: bool = typer.Option(
         False,
         "--act-on-pass",
         help="If node baseline verification passes, still call an agent to attempt accomplishing the objective (useful for docs/chore tasks).",
     ),
     export_artifacts_dir: Optional[Path] = typer.Option(None, help="Optional directory to export task artifacts (CI-friendly)"),
-    promote_mode: str = typer.Option("merge", help="Promotion mode: merge|pr"),
+    promote_mode: str = typer.Option("pr", help="Promotion mode: merge|pr (default: pr; merge requires explicit approval)"),
 ) -> None:
     orch = Orchestrator.for_repo(repo)
     params: dict[str, str] = {}
@@ -688,6 +926,12 @@ def task_run_dag(
             raise typer.BadParameter("agent-param must be key=value")
         k, v = item.split("=", 1)
         params[k] = v
+    pparams: dict[str, str] = {}
+    for item in planner_param or []:
+        if "=" not in item:
+            raise typer.BadParameter("planner-param must be key=value")
+        k, v = item.split("=", 1)
+        pparams[k] = v
     result = orch.run_task_dag(
         task_id=task_id,
         verify_profile=verify_profile,
@@ -695,6 +939,9 @@ def task_run_dag(
         max_repairs=max_repairs,
         agent=agent,
         agent_params=params or None,
+        auto_plan=bool(auto_plan),
+        planner=(str(planner).strip() if planner else None),
+        planner_params=pparams or None,
         act_on_pass=act_on_pass,
         export_artifacts_dir=export_artifacts_dir,
         promote_mode=promote_mode,
@@ -972,12 +1219,44 @@ def task_prune(
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
 
-    # Determine ordering by artifact mtime (acts as "last touched" heuristic).
+    # Determine ordering by "last touched" heuristic across artifacts + worktrees.
+    #
+    # Important: users can independently delete/prune artifacts, leaving worktrees behind.
+    # If we only look at artifacts_dir, those orphaned worktrees will never be pruned.
+    def _task_id_from_dirname(name: str) -> str | None:
+        s = str(name or "").strip()
+        return s if (s.startswith("T-") and len(s) >= 4) else None
+
+    def _safe_mtime(p: Path) -> float:
+        try:
+            return float(p.stat().st_mtime)
+        except Exception:
+            return 0.0
+
+    touched: dict[str, float] = {}
     artifacts_dir = orch.paths.artifacts_dir
-    task_dirs = [p for p in artifacts_dir.iterdir() if p.is_dir() and p.name.startswith("T-")] if artifacts_dir.exists() else []
-    task_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    keep = {p.name for p in task_dirs[: max(0, int(keep_last))]}
-    prune = [p.name for p in task_dirs if p.name not in keep]
+    if artifacts_dir.exists():
+        for p in artifacts_dir.iterdir():
+            if not p.is_dir():
+                continue
+            tid = _task_id_from_dirname(p.name)
+            if not tid:
+                continue
+            touched[tid] = max(touched.get(tid, 0.0), _safe_mtime(p))
+
+    worktrees_dir = getattr(orch.workspace, "worktrees_dir", None)
+    if isinstance(worktrees_dir, Path) and worktrees_dir.exists():
+        for p in worktrees_dir.iterdir():
+            if not p.is_dir():
+                continue
+            tid = _task_id_from_dirname(p.name)
+            if not tid:
+                continue
+            touched[tid] = max(touched.get(tid, 0.0), _safe_mtime(p))
+
+    ordered = sorted(touched.items(), key=lambda kv: kv[1], reverse=True)
+    keep = {tid for (tid, _mt) in ordered[: max(0, int(keep_last))]}
+    prune = [tid for (tid, _mt) in ordered if tid not in keep]
 
     # Prune worktrees/artifacts.
     deleted_worktrees = 0
@@ -986,8 +1265,17 @@ def task_prune(
     for tid in prune:
         wt = orch.workspace.worktree_path(tid)
         if wt.exists():
-            orch.workspace.remove_worktree(tid)
-            deleted_worktrees += 1
+            # Best-effort: remove via git first, then ensure the directory is gone.
+            try:
+                orch.workspace.remove_worktree(tid)
+            except Exception:
+                pass
+            if wt.exists():
+                import shutil
+
+                shutil.rmtree(wt, ignore_errors=True)
+            if not wt.exists():
+                deleted_worktrees += 1
         ad = orch.paths.artifacts_dir / tid
         if ad.exists():
             import shutil
@@ -997,6 +1285,14 @@ def task_prune(
         if delete_branches:
             orch.workspace.delete_task_branch(tid)
             deleted_branches_n += 1
+
+    # Best-effort: clean stale git worktree metadata (can accumulate after force-removals).
+    try:
+        from code_assist.orchestrator.git_ops import git as _git
+
+        _git(repo, ["worktree", "prune"], cwd=repo)
+    except Exception:
+        pass
 
     # Compress logs for kept tasks (best-effort).
     if compress_logs:
@@ -1116,10 +1412,19 @@ def worker_enqueue(
     max_repairs: int = typer.Option(5),
     agent: Optional[str] = typer.Option(None),
     act_on_pass: bool = typer.Option(False, "--act-on-pass"),
+    auto_plan: bool = typer.Option(True, "--auto-plan/--no-auto-plan"),
+    planner: Optional[str] = typer.Option(None),
+    planner_param: Optional[list[str]] = typer.Option(None, help="Planner param override(s) as key=value (repeatable)."),
 ) -> None:
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
     q = FileWorkerQueue(repo / ".code_assist" / "queue.jsonl")
+    pparams: dict[str, str] = {}
+    for item in planner_param or []:
+        if "=" not in item:
+            raise typer.BadParameter("planner-param must be key=value")
+        k, v = item.split("=", 1)
+        pparams[k] = v
     q.enqueue(
         WorkItem(
             repo=str(repo),
@@ -1130,6 +1435,9 @@ def worker_enqueue(
             max_repairs=max_repairs,
             agent=agent,
             act_on_pass=act_on_pass,
+            auto_plan=bool(auto_plan),
+            planner=(str(planner).strip() if planner else None),
+            planner_params=pparams or None,
         )
     )
     _echo_json({"enqueued": task_id, "queue_path": str(q.path)})
@@ -1157,6 +1465,9 @@ def worker_run_next(
             max_repairs=item.max_repairs,
             agent=item.agent,
             act_on_pass=item.act_on_pass,
+            auto_plan=bool(getattr(item, "auto_plan", True)),
+            planner=getattr(item, "planner", None),
+            planner_params=getattr(item, "planner_params", None),
         )
     else:
         v = orch2.run_task(

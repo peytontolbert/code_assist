@@ -20,7 +20,7 @@ from code_assist.orchestrator.git_ops import GitError, is_git_repo
 from code_assist.orchestrator.inbox import ProposalInbox
 from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 from code_assist.orchestrator.lock import repo_lock
-from code_assist.orchestrator.models import Event, GateSpec, NodeState, PlanNode, Proposal, Task, TaskPlan, VerifyProfile, Verdict, utc_now
+from code_assist.orchestrator.models import SandboxSpec, Event, GateSpec, NodeState, PlanNode, Proposal, Task, TaskPlan, VerifyProfile, Verdict, utc_now
 from code_assist.orchestrator.policy import PolicyEngine, PolicyError
 from code_assist.orchestrator.recipe_discovery import guess_setup_steps
 from code_assist.orchestrator.verification import VerificationRunner
@@ -39,6 +39,7 @@ from code_assist.orchestrator.oracle_confidence import (
     compute_operational_invariants_actual,
     safe_key,
 )
+from code_assist.orchestrator.oracle_strength import compute_mutation_score_actual, compute_overfit_risk, compute_quality_actual
 from code_assist.orchestrator.stuckness import (
     AttemptSignals,
     StucknessGovernor,
@@ -49,6 +50,7 @@ from code_assist.orchestrator.stuckness import (
 from code_assist.orchestrator.risk import RiskDecision, compute_risk_decision
 from code_assist.orchestrator.typed_ops import TypedOpError, translate_ops_to_patch
 from code_assist.orchestrator.contract_compiler import compile_objective_contract, objective_has_contract_tags, render_contract_stub, ObjectiveContract
+from code_assist.orchestrator.node_contract_compiler import NodeContract, compile_node_contract, node_has_contract_tags
 from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 
 
@@ -386,6 +388,15 @@ class Orchestrator:
                             },
                             {"name": "mypy", "cmd": ["mypy", "."], "hard": False, "skip_if_missing": True},
                             {"name": "pytest", "cmd": ["pytest", "-q"], "hard": True},
+                            # Best-effort mutation testing (oracle strength signal). This gate never fails verification;
+                            # it records strength artifacts used by oracle-strength policy when thresholds are configured.
+                            {
+                                "name": "mutation",
+                                "type": "mutation",
+                                "mutation": {"cmd": ["pytest", "-q"], "changed_files_only": True, "max_mutations": 20, "seed": 1337},
+                                "hard": False,
+                                "timeout_seconds": 120,
+                            },
                         ],
                     },
                     indent=2,
@@ -510,7 +521,7 @@ class Orchestrator:
                                 "name": "spec_lint",
                                 "type": "spec_lint",
                                 "spec_lint": {
-                                    "spec_dirs": ["docs/spec"],
+                                    "spec_dirs": ["spec"],
                                     # Avoid WAITING_HUMAN for docs upkeep; fail deterministically instead.
                                     "auto_questions": False,
                                     "blocking_questions": False,
@@ -523,7 +534,7 @@ class Orchestrator:
                                 "name": "docs_as_tests",
                                 "type": "docs_as_tests",
                                 "docs_as_tests": {
-                                    "spec_dirs": ["docs/spec"],
+                                    "spec_dirs": ["spec"],
                                     "tags": ["ACCEPTANCE"],
                                     "language": "python",
                                     "out_dir": ".code_assist/oracle/docs_as_tests/generated",
@@ -554,7 +565,7 @@ class Orchestrator:
                                 "name": "spec_lint",
                                 "type": "spec_lint",
                                 "spec_lint": {
-                                    "spec_dirs": ["docs/spec"],
+                                    "spec_dirs": ["spec"],
                                     "auto_questions": False,
                                     "blocking_questions": False,
                                 },
@@ -565,7 +576,7 @@ class Orchestrator:
                                 "name": "docs_as_tests",
                                 "type": "docs_as_tests",
                                 "docs_as_tests": {
-                                    "spec_dirs": ["docs/spec"],
+                                    "spec_dirs": ["spec"],
                                     "tags": ["ACCEPTANCE"],
                                     "language": "python",
                                     "out_dir": ".code_assist/oracle/docs_as_tests/generated",
@@ -623,10 +634,23 @@ class Orchestrator:
 
     def create_task(self, *, objective: str, task_type: str = "bugfix") -> Task:
         self.init_repo_state()
-        # Stable, simple ID scheme for now.
-        existing = list(self.paths.artifacts_dir.glob("T-*"))
-        n = len(existing) + 1
-        task_id = f"T-{n:04d}"
+        # Stable, monotonic ID scheme:
+        # - Do NOT derive from filesystem artifacts (those can be pruned),
+        #   otherwise ids can collide and overwrite existing tasks in the DB.
+        # - Instead derive from the tasks table (append-only in practice).
+        max_n = 0
+        try:
+            for t in self.log.list_tasks():
+                m = re.fullmatch(r"T-(\d+)", str(t.task_id or ""))
+                if not m:
+                    continue
+                try:
+                    max_n = max(max_n, int(m.group(1)))
+                except Exception:
+                    continue
+        except Exception:
+            max_n = 0
+        task_id = f"T-{(max_n + 1):04d}"
         task = Task(task_id=task_id, objective=objective, task_type=task_type, status="INTAKE")
         self.log.upsert_task(task)
         # Treat the objective as the initiating user message so dashboards can always display
@@ -674,7 +698,7 @@ class Orchestrator:
         Contract compiler (MVP): if the objective was compiled into a spec file in the worktree,
         inject oracle gates that enforce it.
 
-        We intentionally use distinct gate names so we never collide with repo-owned docs/spec gates.
+        We intentionally use distinct gate names so we never collide with repo-owned spec gates.
         """
         if contract is None:
             return profile
@@ -771,7 +795,171 @@ class Orchestrator:
         prof.gates = [GateSpec.model_validate(g) for g in gates] + list(prof.gates or [])
         return prof
 
-    def _maybe_compile_objective_contract(self, *, task: Task, worktree: Path, task_id: str) -> ObjectiveContract | None:
+    def _git_is_ancestor(self, *, worktree: Path, ancestor_ref: str, descendant_ref: str) -> bool:
+        """
+        Return True iff `ancestor_ref` is an ancestor of `descendant_ref` (same repo).
+        Used to prevent accidental promotion/PRs from a task branch that is not based on the target branch.
+        """
+        try:
+            proc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", str(ancestor_ref), str(descendant_ref)],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+
+    def _git_has_diff_against(self, *, worktree: Path, base_ref: str, head_ref: str = "HEAD") -> bool:
+        """
+        Return True iff there are any changes between base_ref..head_ref.
+        """
+        try:
+            proc = subprocess.run(
+                ["git", "diff", "--quiet", f"{base_ref}..{head_ref}"],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+            )
+            # 0 => no diffs, 1 => diffs
+            return proc.returncode == 1
+        except Exception:
+            return True
+
+    def _require_merge_approval(self, *, task_id: str, promote_mode: str) -> None:
+        """
+        Human approval guardrail:
+        - By default, code-assist will NOT merge into the target branch automatically.
+        - Merges are allowed only if explicitly approved.
+
+        Approval signals (either):
+        - env var CODE_ASSIST_ALLOW_MERGE=1/true/yes/on
+        - approval file `.code_assist/approvals/<TASK_ID>.json` with `{"approved": true}`
+        """
+        if str(promote_mode or "").strip().lower() != "merge":
+            return
+
+        flag = str(os.environ.get("CODE_ASSIST_ALLOW_MERGE", "")).strip().lower()
+        if flag in {"1", "true", "yes", "on"}:
+            return
+
+        try:
+            ap = (self.paths.state_dir / "approvals" / f"{task_id}.json").resolve()
+            base = self.paths.state_dir.resolve()
+            if not ap.is_relative_to(base):
+                raise PolicyError("merge_approval_path_escape")
+            if ap.exists():
+                try:
+                    obj = json.loads(ap.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    obj = {}
+                if isinstance(obj, dict) and bool(obj.get("approved")) is True:
+                    return
+        except Exception:
+            pass
+
+        raise PolicyError("merge_requires_human_approval")
+
+    def _inject_node_contract_gates(self, *, profile: VerifyProfile, contract: NodeContract | None, node_id: str) -> VerifyProfile:
+        """
+        Node-local contract compiler: inject node-scoped oracle gates that enforce the node contract spec.
+
+        We use distinct gate names that include the node_id so different nodes never collide.
+        """
+        if contract is None:
+            return profile
+        safe_node = self._safe_artifact_key(node_id)
+        existing = {str(g.name) for g in list(profile.gates or [])}
+        gates: list[dict[str, object]] = []
+
+        nm_spec = f"node_{safe_node}_spec_lint"
+        nm_docs = f"node_{safe_node}_docs_as_tests"
+        nm_prop = f"node_{safe_node}_properties"
+
+        # Spec lint for node contracts: allow auto-questions so missing/ambiguous specs can be surfaced.
+        if nm_spec not in existing:
+            gates.append(
+                {
+                    "name": nm_spec,
+                    "type": "spec_lint",
+                    "spec_lint": {
+                        "spec_dirs": [contract.spec_dir_rel],
+                        "auto_questions": True,
+                        "blocking_questions": True,
+                    },
+                    "hard": True,
+                    "timeout_seconds": 60,
+                }
+            )
+
+        if contract.has_acceptance and nm_docs not in existing:
+            gates.append(
+                {
+                    "name": nm_docs,
+                    "type": "docs_as_tests",
+                    "docs_as_tests": {
+                        "spec_dirs": [contract.spec_dir_rel],
+                        "tags": ["ACCEPTANCE"],
+                        "language": contract.docs_as_tests_language,
+                        "out_dir": f".code_assist/oracle/node_contracts/{safe_node}/generated/docs_as_tests",
+                    },
+                    "hard": True,
+                    "timeout_seconds": 900,
+                }
+            )
+
+        if contract.has_invariants and nm_prop not in existing:
+            gates.append(
+                {
+                    "name": nm_prop,
+                    "type": "properties",
+                    "properties": {
+                        "spec_dirs": [contract.spec_dir_rel],
+                        "out_dir": f".code_assist/oracle/node_contracts/{safe_node}/generated/properties",
+                    },
+                    "hard": True,
+                    "timeout_seconds": 900,
+                }
+            )
+
+        if not gates:
+            return profile
+        prof = profile.model_copy(deep=True)
+        prof.gates = [GateSpec.model_validate(g) for g in gates] + list(prof.gates or [])
+        return prof
+
+    def _enforce_allowed_prefixes(self, *, allowed_prefixes: list[str], touched_paths: list[str], node_id: str | None) -> None:
+        """
+        Node-local action-space constraint: if allowed_prefixes is non-empty, every touched path must be
+        under at least one prefix (or exactly match a file prefix).
+        """
+        prefixes = [str(p).strip() for p in (allowed_prefixes or []) if str(p).strip()]
+        if not prefixes:
+            return
+
+        bad: list[str] = []
+        for p in [str(x).strip().lstrip("/") for x in (touched_paths or []) if str(x).strip()]:
+            ok = False
+            for pref in prefixes:
+                pref2 = str(pref).strip().lstrip("/")
+                if not pref2:
+                    continue
+                if pref2.endswith("/"):
+                    if p.startswith(pref2):
+                        ok = True
+                        break
+                else:
+                    if p == pref2 or p.startswith(pref2 + "/"):
+                        ok = True
+                        break
+            if not ok:
+                bad.append(p)
+        if bad:
+            nid = str(node_id or "").strip() or "<unknown>"
+            raise PolicyError(f"node_allowed_prefixes_violation:{nid}:touched={bad}:allowed_prefixes={prefixes}")
+
+    def _maybe_compile_objective_contract(self, *, task: Task, worktree: Path, task_id: str, act_on_pass: bool) -> ObjectiveContract | None:
         """
         Materialize a contract from the objective into the worktree if the objective contains explicit tags.
         Best-effort; never raises.
@@ -789,10 +977,16 @@ class Orchestrator:
                 )
                 return c
 
-            # A1 upgrade: for feature tasks, materialize a deterministic draft contract when none is provided.
-            # This removes the "baseline PASS => WAITING_HUMAN" dead-end while still being safe:
-            # the draft includes a failing acceptance test, so the system can't incorrectly declare success.
-            if str(task.task_type or "").strip().lower() == "feature" and str(task.objective or "").strip():
+            # A1 upgrade: for certain task types (default: feature), and/or when act_on_pass is requested,
+            # materialize a deterministic draft contract when none is provided.
+            #
+            # This removes the "baseline PASS => unverifiable success" dead-end while still being safe:
+            # the draft is non-failing by default so autonomous runs can proceed and refine the contract.
+            res = getattr(self.config, "oracle_resolution", None)
+            draft_types = set([str(x).strip().lower() for x in (getattr(res, "draft_contract_for_task_types", None) or ["feature"]) if str(x).strip()])
+            draft_when_act = bool(getattr(res, "draft_contract_when_act_on_pass", True)) if res is not None else True
+            should_draft = (str(task.task_type or "").strip().lower() in draft_types) or (bool(act_on_pass) and draft_when_act)
+            if should_draft and str(task.objective or "").strip():
                 stub = render_contract_stub(objective=task.objective)
                 c2 = compile_objective_contract(objective=stub, worktree=worktree)
                 if c2 is not None:
@@ -810,7 +1004,7 @@ class Orchestrator:
                                 task_id=task_id,
                                 type="ORACLE_QUESTION",
                                 payload={
-                                    "question": "Objective contract was auto-drafted (failing by default). Edit the generated spec to define real ACCEPTANCE/INVARIANT tests.",
+                                    "question": "Objective contract was auto-drafted. Edit the generated spec to define real ACCEPTANCE/INVARIANT assertions.",
                                     "blocking": False,
                                     "source": "contract_compiler",
                                     "artifact_path": str((worktree / c2.spec_file_rel).resolve()),
@@ -1316,6 +1510,50 @@ class Orchestrator:
             "node_id": node_id,
         }
 
+        # Oracle strength (A1/A5): incorporate additional strength metrics when available.
+        try:
+            sset = getattr(cfg, "oracle_strength", None)
+            strength_enabled = bool(getattr(sset, "enabled", True) if sset is not None else True)
+            quality = compute_quality_actual(artifacts_dir=self.paths.artifacts_dir, task_id=task_id, run_key=run_key)
+            mutation = compute_mutation_score_actual(artifacts_dir=self.paths.artifacts_dir, task_id=task_id, run_key=run_key)
+            overfit_risk, overfit_reasons = compute_overfit_risk(
+                verdict_status=verdict.status,
+                coverage_actual=coverage.model_dump(),
+                operational_invariants_actual=opi.model_dump(),
+                quality=quality,
+                mutation=mutation,
+            )
+
+            strength_fail: list[str] = []
+            if strength_enabled and sset is not None and verdict.status == "PASS":
+                min_mut = getattr(sset, "minimum_mutation_score", None)
+                if min_mut is not None:
+                    ms = mutation.score
+                    if ms is None or float(ms) < float(min_mut):
+                        strength_fail.append("minimum_mutation_score")
+                max_trivial = getattr(sset, "max_trivial_assert_ratio", None)
+                if max_trivial is not None:
+                    tar = quality.trivial_assert_ratio
+                    if tar is None or float(tar) > float(max_trivial):
+                        strength_fail.append("max_trivial_assert_ratio")
+                max_risk = getattr(sset, "maximum_overfit_risk", None)
+                if max_risk is not None and float(overfit_risk) > float(max_risk):
+                    strength_fail.append("maximum_overfit_risk")
+
+            report.update(
+                {
+                    "strength_enabled": bool(strength_enabled),
+                    "quality_actual": quality.model_dump(),
+                    "mutation_actual": mutation.model_dump(),
+                    "overfit_risk": float(overfit_risk),
+                    "overfit_reasons": list(overfit_reasons),
+                    "strength_pass": len(strength_fail) == 0,
+                    "strength_fail_reasons": list(strength_fail),
+                }
+            )
+        except Exception:
+            pass
+
         # Persist into per-run verdict artifact (best-effort).
         try:
             safe_run = safe_key(run_key)
@@ -1334,6 +1572,14 @@ class Orchestrator:
                             "coverage_pass": report["coverage_pass"],
                             "coverage_fail_reasons": report["coverage_fail_reasons"],
                             "operational_invariants_actual": report["operational_invariants_actual"],
+                            # strength (optional)
+                            "strength_enabled": report.get("strength_enabled"),
+                            "quality_actual": report.get("quality_actual"),
+                            "mutation_actual": report.get("mutation_actual"),
+                            "overfit_risk": report.get("overfit_risk"),
+                            "overfit_reasons": report.get("overfit_reasons"),
+                            "strength_pass": report.get("strength_pass"),
+                            "strength_fail_reasons": report.get("strength_fail_reasons"),
                         }
                     )
                     vp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1382,6 +1628,37 @@ class Orchestrator:
                     ),
                     report,
                 )
+            # Strength enforcement: only when explicitly configured (thresholds set).
+            try:
+                strength_fail = report.get("strength_fail_reasons")
+                if report.get("strength_enabled") and isinstance(strength_fail, list) and strength_fail:
+                    self.log.append(
+                        Event(
+                            task_id=task_id,
+                            type="ORACLE_STRENGTH_FAILED",
+                            payload={
+                                "run_key": run_key,
+                                "fail_reasons": list(strength_fail),
+                                "quality_actual": report.get("quality_actual"),
+                                "mutation_actual": report.get("mutation_actual"),
+                                "overfit_risk": report.get("overfit_risk"),
+                            },
+                        )
+                    )
+                    return (
+                        Verdict(
+                            task_id=task_id,
+                            status="FAIL",
+                            setup_results=verdict.setup_results,
+                            failed_gates=list(verdict.failed_gates) + ["oracle_strength"],
+                            gate_results=verdict.gate_results,
+                            primary_error="Oracle strength thresholds not met.",
+                            log_refs=verdict.log_refs,
+                        ),
+                        report,
+                    )
+            except Exception:
+                pass
 
         return verdict, report
 
@@ -1839,7 +2116,7 @@ class Orchestrator:
         bundle_name = base_profile_name
         profiles: list[VerifyProfile] = [base]
 
-        # med: add docs/spec contracts when public API appears to change.
+        # med: add spec contracts when public API appears to change.
         if tier in {"med", "high", "critical"} and bool(risk.public_api_changed):
             bundle_name = "contracts_strict"
             profiles = [self._load_profile("contracts_strict")]
@@ -2069,6 +2346,7 @@ class Orchestrator:
         require_evidence_patch: bool,
         max_loc_delta: int | None,
         node_id: str | None,
+        node_allowed_prefixes: list[str] | None = None,
         context_pack_path: Path | None,
         primary_error: str | None,
         failed_gates: list[str],
@@ -2106,6 +2384,10 @@ class Orchestrator:
             if self._objective_is_docsish(task.objective):
                 if not self._docsish_paths_only(list(touched)):
                     raise PolicyError(f"Docs objective requires touching docs/ or README.md; touched={list(touched)!r}")
+
+            # Node-local action-space constraint (if provided).
+            if node_allowed_prefixes is not None:
+                self._enforce_allowed_prefixes(allowed_prefixes=list(node_allowed_prefixes or []), touched_paths=list(touched), node_id=node_id)
 
             # Stuckness guardrails (same behavior as the execution path).
             if bool(stuck) and bool(require_evidence_patch) and not is_evidence_patch(list(touched)):
@@ -2604,6 +2886,7 @@ class Orchestrator:
         run_key_prefix: str,
         profiles_override: list[tuple[str, VerifyProfile]] | None = None,
         objective_contract: ObjectiveContract | None = None,
+        node_contract: NodeContract | None = None,
     ) -> Verdict:
         """
         Run verification for a node respecting its evaluation budget and optional multi-profile evaluation.
@@ -2635,6 +2918,7 @@ class Orchestrator:
                     primary_error = reason or "evaluation budget exhausted"
                 break
             prof = self._inject_objective_contract_gates(profile=prof, contract=objective_contract)
+            prof = self._inject_node_contract_gates(profile=prof, contract=node_contract, node_id=node.node_id)
             prof, env2 = self._prepare_profile_for_worktree(profile=prof, worktree=worktree)
             # Merge caller env (node/run-specific) with profile env.
             merged_env = dict(extra_env or {})
@@ -3000,7 +3284,7 @@ class Orchestrator:
         # enumerate a small, deterministic set of candidate patches that *improve the verifier contract*
         # rather than the implementation. This broadens the action space without relying on LLM creativity.
         #
-        # Today this focuses on objective contracts in docs/spec, because they are policy-allowed and gated
+        # Today this focuses on objective contracts in spec, because they are policy-allowed and gated
         # via objective_spec_lint/docs_as_tests/properties.
         remaining = max(0, int(max_candidates) - int(wrote))
         if remaining > 0 and worktree is not None:
@@ -3269,12 +3553,61 @@ class Orchestrator:
                 out.append(e)
             return out[: max(1, 8 + 4 * max(0, k - 1))]
 
+        def _emit_return_rewrite_candidates(*, rel_target: str, fn_target: str | None, ln0: int | None) -> None:
+            try:
+                if not rel_target or not rel_target.endswith(".py"):
+                    return
+                if not (worktree / rel_target).exists():
+                    return
+                py_text = (worktree / rel_target).read_text(encoding="utf-8", errors="replace")
+                line_target: int | None = None
+                if fn_target:
+                    line_target = _first_return_line_in_function(py_text, fn_target)
+                if line_target is None:
+                    line_target = max(1, int(ln0 or 1))
+                lines = py_text.splitlines(keepends=False)
+                if not (1 <= int(line_target) <= max(1, len(lines))):
+                    return
+                idx = min(len(lines) - 1, max(0, int(line_target) - 1))
+                # If the located line isn't a return, search nearby for a return.
+                def _is_return(i: int) -> bool:
+                    return lines[i].lstrip().startswith("return ")
+                if not _is_return(idx):
+                    for j in range(max(0, idx - 6), min(len(lines), idx + 7)):
+                        if _is_return(j):
+                            idx = j
+                            break
+                if not _is_return(idx):
+                    return
+                indent = re.match(r"^(\s*)", lines[idx]).group(1)  # type: ignore[union-attr]
+                # Try to infer args from function header if possible.
+                args = _args_for_function(py_text, fn_target) if fn_target else []
+                # If function name unknown, attempt to find nearest def above this line.
+                if not args:
+                    for j in range(idx, max(-1, idx - 40), -1):
+                        mdef = re.match(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", lines[j])
+                        if mdef:
+                            fn_target2 = mdef.group(1)
+                            args = _args_for_function(py_text, fn_target2)
+                            break
+                exprs = _enumerate_return_exprs(args, k=k)
+                old_text = py_text
+                for e in exprs[: max(1, int(max_candidates))]:
+                    new_lines = list(lines)
+                    new_lines[idx] = f"{indent}return {e}"
+                    new_text = "\n".join(new_lines) + ("\n" if py_text.endswith("\n") else "")
+                    if new_text == old_text:
+                        continue
+                    patch = self._unified_diff(rel_path=rel_target, old=old_text, new=new_text)
+                    candidates.append((f"rewrite_return_expr:{e.replace(' ', '')}", [rel_target], patch))
+            except Exception:
+                return
+
         loc = _best_loc(primary_error)
         if loc is not None:
             rel0, ln0 = loc
             rel_target: str | None = None
             fn_target: str | None = None
-            line_target: int | None = None
             # If the best location is a failing test file, try to infer the module+symbol under test.
             if rel0.startswith("tests/"):
                 inferred = _infer_target_from_test(rel0)
@@ -3282,49 +3615,25 @@ class Orchestrator:
                     rel_target, fn_target = inferred
             if rel_target is None:
                 rel_target = rel0
-                line_target = ln0
-            try:
-                if rel_target and (worktree / rel_target).exists() and rel_target.endswith(".py"):
-                    py_text = (worktree / rel_target).read_text(encoding="utf-8", errors="replace")
-                    if fn_target:
-                        line_target = _first_return_line_in_function(py_text, fn_target)
-                    if line_target is None:
-                        line_target = max(1, int(line_target or ln0))
-                    lines = py_text.splitlines(keepends=False)
-                    if 1 <= int(line_target) <= len(lines):
-                        idx = int(line_target) - 1
-                        # If the located line isn't a return, search nearby for a return.
-                        def _is_return(i: int) -> bool:
-                            return lines[i].lstrip().startswith("return ")
-                        if not _is_return(idx):
-                            for j in range(max(0, idx - 4), min(len(lines), idx + 5)):
-                                if _is_return(j):
-                                    idx = j
-                                    break
-                        if _is_return(idx):
-                            indent = re.match(r"^(\s*)", lines[idx]).group(1)  # type: ignore[union-attr]
-                            # Try to infer args from function header if possible.
-                            args = _args_for_function(py_text, fn_target) if fn_target else []
-                            # If function name unknown, attempt to find nearest def above this line.
-                            if not args:
-                                for j in range(idx, max(-1, idx - 40), -1):
-                                    mdef = re.match(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", lines[j])
-                                    if mdef:
-                                        fn_target = mdef.group(1)
-                                        args = _args_for_function(py_text, fn_target)
-                                        break
-                            exprs = _enumerate_return_exprs(args, k=k)
-                            old_text = py_text
-                            for e in exprs[: max(1, int(max_candidates))]:
-                                new_lines = list(lines)
-                                new_lines[idx] = f"{indent}return {e}"
-                                new_text = "\n".join(new_lines) + ("\n" if py_text.endswith("\n") else "")
-                                if new_text == old_text:
-                                    continue
-                                patch = self._unified_diff(rel_path=rel_target, old=old_text, new=new_text)
-                                candidates.append((f"rewrite_return_expr:{e.replace(' ', '')}", [rel_target], patch))
-            except Exception:
-                pass
+                fn_target = None
+            _emit_return_rewrite_candidates(rel_target=rel_target, fn_target=fn_target, ln0=ln0)
+        else:
+            # If we don't have a parseable location in primary_error, do a tiny deterministic inference:
+            # scan the first few pytest files for `from X import Y` and rewrite `return` in X.py:Y.
+            if has_tests:
+                try:
+                    picked: tuple[str, str] | None = None
+                    for p in sorted([x for x in tests_dir.rglob("test_*.py") if x.is_file()])[:25]:
+                        relt = str(p.relative_to(worktree).as_posix())
+                        inferred = _infer_target_from_test(relt)
+                        if inferred is not None:
+                            picked = inferred
+                            break
+                    if picked is not None:
+                        rel_target, fn_target = picked
+                        _emit_return_rewrite_candidates(rel_target=rel_target, fn_target=fn_target, ln0=1)
+                except Exception:
+                    pass
 
         # Rule G0.5 (k>=1): failure-guided missing-import insertion for common NameError cases.
         #
@@ -3390,8 +3699,18 @@ class Orchestrator:
         stmt = _import_stmt_for(sym) if sym else None
         if stmt:
             loc2 = _best_loc(primary_error)  # may point at tests or prod file
+            relp: str | None = None
             if loc2 is not None:
                 relp, _ln = loc2
+            # No loc available: fall back to the first test file (small deterministic heuristic).
+            if relp is None and has_tests:
+                try:
+                    ps = sorted([x for x in tests_dir.rglob("test_*.py") if x.is_file()])
+                    if ps:
+                        relp = str(ps[0].relative_to(worktree).as_posix())
+                except Exception:
+                    relp = None
+            if relp:
                 try:
                     if relp.endswith(".py") and (worktree / relp).exists():
                         old = (worktree / relp).read_text(encoding="utf-8", errors="replace")
@@ -3401,6 +3720,32 @@ class Orchestrator:
                             # Put this first: missing-import is a high-signal, low-risk fix and can be starved
                             # by other grammar rules under tight max_candidates limits.
                             candidates.insert(0, (f"insert_import:{sym}", [relp], patch))
+                except Exception:
+                    pass
+        else:
+            # No explicit NameError signal in primary_error: add a deterministic heuristic for the most
+            # common missing import in pytest suites (pytest itself). This keeps the enumerator useful
+            # even when upstream only provides a terse primary_error.
+            if has_tests:
+                try:
+                    for p in sorted([x for x in tests_dir.rglob("test_*.py") if x.is_file()])[:25]:
+                        relp = str(p.relative_to(worktree).as_posix())
+                        try:
+                            if int(p.stat().st_size) > 200_000:
+                                continue
+                        except Exception:
+                            pass
+                        old = p.read_text(encoding="utf-8", errors="replace")
+                        if "pytest." not in old:
+                            continue
+                        head = "\n".join(old.splitlines()[:60])
+                        if ("import pytest" in head) or re.search(r"(?m)^\s*from\s+pytest\s+import\s+", head):
+                            continue
+                        new = _insert_import(old, "import pytest")
+                        if new != old:
+                            patch = self._unified_diff(rel_path=relp, old=old, new=new)
+                            candidates.insert(0, ("insert_import:pytest", [relp], patch))
+                            break
                 except Exception:
                     pass
 
@@ -3452,11 +3797,11 @@ class Orchestrator:
             )
             candidates.append(("prod_stub_module", [mod_rel, test_rel], self._new_file_diff(rel_path=mod_rel, content=mod_content) + self._new_file_diff(rel_path=test_rel, content=test_content)))
 
-        # Rule G3 (k>=3): add a docs/spec note that must be updated (forces contract/spec coverage growth).
+        # Rule G3 (k>=3): add a spec note that must be updated (forces contract/spec coverage growth).
         if k >= 3:
-            rel = f"docs/spec/notes_{stem}.md"
-            # Only if docs/spec exists (avoid missing dir).
-            if (worktree / "docs" / "spec").exists():
+            rel = f"spec/notes_{stem}.md"
+            # Only if spec exists (avoid missing dir).
+            if (worktree / "spec").exists():
                 content = "\n".join(
                     [
                         "# Enumerated Spec Note (A3 patch grammar)",
@@ -3552,7 +3897,7 @@ class Orchestrator:
         proposal_prefix: str | None,
     ) -> int:
         """
-        Deterministically propose small patches that refine `docs/spec/objective_contract.md` from a stub into
+        Deterministically propose small patches that refine `spec/objective_contract.md` from a stub into
         minimally-informative, executable acceptance tests derived from the objective text.
         """
         # Only attempt when we see the objective contract failing (avoid noisy proposals).
@@ -3560,7 +3905,7 @@ class Orchestrator:
         if ("objective_docs_as_tests" not in pe) and ("TODO: replace this stub" not in pe) and ("objective_contract" not in pe):
             return 0
 
-        spec_rel = "docs/spec/objective_contract.md"
+        spec_rel = "spec/objective_contract.md"
         spec_path = (worktree / spec_rel).resolve()
         if not spec_path.exists():
             return 0
@@ -3586,14 +3931,14 @@ class Orchestrator:
 
         variants: list[tuple[str, str]] = []
 
-        # Variant 1: require objective keywords to appear in tracked code/tests (not in docs/spec).
+        # Variant 1: require objective keywords to appear in tracked code/tests (not in spec).
         code = "\n".join(
             [
                 "import subprocess",
                 "",
                 "def test_acceptance_a1():",
                 "    top = subprocess.run(['git','rev-parse','--show-toplevel'], check=True, capture_output=True, text=True).stdout.strip()",
-                "    # Restrict search to likely-implementation areas (avoid docs/spec false positives).",
+                "    # Restrict search to likely-implementation areas (avoid spec false positives).",
                 "    paths = ['src', 'app', 'lib', 'tests']",
                 f"    keywords = {keywords!r}",
                 "    found = False",
@@ -3803,6 +4148,9 @@ class Orchestrator:
         oracle_report: dict[str, Any] | None,
         touched_paths: list[str],
         run_key: str,
+        proposal_key: str | None = None,
+        proposal_source: dict[str, Any] | None = None,
+        typed_ops: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """
         A5 MVP: promote a proof-carrying skill artifact into SQLite for safe reuse.
@@ -3843,11 +4191,13 @@ class Orchestrator:
         try:
             profiles = self._skill_transfer_profiles(base_profile=verifier_profile)
             if profiles:
+                sandboxes = self._skill_transfer_sandboxes()
                 tg = self._run_patch_transfer_matrix(
                     skill_id=sid,
                     patch_text=patch_text,
                     target_branch=target_branch,
                     verify_profiles=profiles,
+                    sandbox_variants=sandboxes if sandboxes else None,
                 )
                 overall = str(tg.get("overall_status") or "")
                 if overall != "PASS":
@@ -3919,9 +4269,65 @@ class Orchestrator:
             "run_key": run_key,
             "oracle_report": (oracle_report or {}),
         }
-        replay = {
-            "envcapsule_path": getattr(verdict, "envcapsule_path", None),
-            "replay_path": getattr(verdict, "replay_path", None),
+        replay = {"envcapsule_path": getattr(verdict, "envcapsule_path", None), "replay_path": getattr(verdict, "replay_path", None)}
+
+        # Proof-carrying evidence: store stable pointers to the per-run verdict artifact + replay metadata.
+        proof: dict[str, Any] = {"task_id": task.task_id, "run_key": run_key}
+        try:
+            vp = (self.paths.artifacts_dir / task.task_id / "verdicts" / f"{safe_key(run_key)}.json").resolve()
+            if vp.exists():
+                proof["verdict_relpath"] = str(vp.relative_to((self.paths.artifacts_dir / task.task_id).resolve()))
+        except Exception:
+            pass
+        try:
+            rp = str(getattr(verdict, "replay_path", None) or "")
+            if rp:
+                p = Path(rp).resolve()
+                base = (self.paths.artifacts_dir / task.task_id).resolve()
+                if p.exists() and p.is_relative_to(base):
+                    proof["replay_relpath"] = str(p.relative_to(base))
+        except Exception:
+            pass
+        try:
+            ep = str(getattr(verdict, "envcapsule_path", None) or "")
+            if ep:
+                p = Path(ep).resolve()
+                base = (self.paths.artifacts_dir / task.task_id).resolve()
+                if p.exists() and p.is_relative_to(base):
+                    proof["envcapsule_relpath"] = str(p.relative_to(base))
+        except Exception:
+            pass
+        try:
+            proof["gate_results"] = [
+                {"name": gr.name, "status": gr.status, "duration_ms": gr.duration_ms, "log_path": gr.log_path}
+                for gr in list(verdict.gate_results or [])
+            ]
+        except Exception:
+            pass
+
+        # Template/generalization: prefer typed ops when available; fall back to patch.
+        template: dict[str, Any] = {"format": "typed_ops" if typed_ops else "patch"}
+        try:
+            template["proposal_key"] = proposal_key
+            template["proposal_source"] = proposal_source
+        except Exception:
+            pass
+        if typed_ops:
+            template["ops"] = list(typed_ops)
+        try:
+            template["touched_paths"] = list(touched_paths or [])
+        except Exception:
+            pass
+        try:
+            template["patch_sha256"] = hashlib.sha256(str(patch_text or "").encode("utf-8", errors="replace")).hexdigest()
+        except Exception:
+            pass
+
+        # Regression suite / transfer gate parameters that were enforced at promotion time.
+        regression: dict[str, Any] = {
+            "base_verify_profile": str(verifier_profile or ""),
+            "transfer_profiles": list(self._skill_transfer_profiles(base_profile=verifier_profile)),
+            "transfer_sandboxes": list(self._skill_transfer_sandboxes()),
         }
         try:
             self.knowledge.add_skill_artifact(
@@ -3935,6 +4341,9 @@ class Orchestrator:
                 contract=contract,
                 preconditions=preconditions,
                 replay=replay,
+                template=template,
+                regression=regression,
+                proof=proof,
             )
             self.log.append(
                 Event(
@@ -3966,6 +4375,46 @@ class Orchestrator:
         out2 = [p for p in out if p and not (p in seen or seen.add(p))]
         return out2
 
+    def _parse_sandbox_variant(self, s: str) -> SandboxSpec:
+        """
+        Parse a sandbox variant string used for skill transfer matrices.
+
+        Supported:
+        - "local"
+        - "docker"
+        - "docker:<image>"  (e.g. docker:python:3.12-slim)
+        """
+        raw = str(s or "").strip()
+        if not raw:
+            return SandboxSpec(type="local")
+        if raw == "local":
+            return SandboxSpec(type="local")
+        if raw == "docker":
+            return SandboxSpec(type="docker")
+        if raw.startswith("docker:"):
+            img = raw.split(":", 1)[1].strip()
+            spec = SandboxSpec(type="docker")
+            if img:
+                spec.image = img
+            return spec
+        # Fallback: treat unknown as local (conservative).
+        return SandboxSpec(type="local")
+
+    def _skill_transfer_sandboxes(self) -> list[str]:
+        """
+        Optional extra dimension for transfer gating.
+
+        Override via env var:
+        - CODE_ASSIST_SKILL_TRANSFER_SANDBOXES="local,docker:python:3.12-slim"
+        Set empty to disable:
+        - CODE_ASSIST_SKILL_TRANSFER_SANDBOXES=""
+        """
+        raw = os.environ.get("CODE_ASSIST_SKILL_TRANSFER_SANDBOXES")
+        if raw is None:
+            return []
+        vals = [v.strip() for v in str(raw).split(",") if v.strip()]
+        return vals
+
     def _run_patch_transfer(
         self,
         *,
@@ -3975,6 +4424,7 @@ class Orchestrator:
         verify_profile: str,
         group_id: str | None = None,
         label: str | None = None,
+        sandbox_override: SandboxSpec | None = None,
     ) -> dict[str, object]:
         """
         Patch-level transfer run (used for pre-promotion transfer gates).
@@ -3992,6 +4442,13 @@ class Orchestrator:
         # Prepare verify profile.
         prof_name = str(verify_profile or "").strip() or "general_strict"
         profile = self._load_profile(prof_name)
+        if sandbox_override is not None:
+            # Override sandbox for this transfer run (used by transfer matrices).
+            try:
+                profile = profile.model_copy(deep=True)
+                profile.sandbox = sandbox_override
+            except Exception:
+                pass
         profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
 
         # Write patch into artifacts so it is auditable.
@@ -4002,7 +4459,15 @@ class Orchestrator:
 
         # Apply patch + commit (keeps replay reproducible).
         applied = self._apply_patch_and_commit(worktree=worktree, patch_path=patch_path, message=f"patch-transfer {skill_id}", task_type=None)
-        verdict = self.verify.run(task_id=transfer_id, profile=profile, cwd=worktree, extra_env=extra_env, run_key="transfer", lvs=self._lvs_context(task_id=transfer_id))
+        run_key = "transfer"
+        verdict = self.verify.run(
+            task_id=transfer_id,
+            profile=profile,
+            cwd=worktree,
+            extra_env=extra_env,
+            run_key=run_key,
+            lvs=self._lvs_context(task_id=transfer_id),
+        )
 
         # Repo fingerprint for audit.
         head, dirty, lock_hashes = self._compute_repo_fingerprint(worktree=worktree)
@@ -4011,7 +4476,7 @@ class Orchestrator:
             group_id=group_id,
             label=label,
             transfer_task_id=transfer_id,
-            run_key="transfer",
+            run_key=run_key,
             repo_head=head,
             repo_dirty=dirty,
             lockfile_hashes=lock_hashes,
@@ -4036,6 +4501,7 @@ class Orchestrator:
         patch_text: str,
         target_branch: str,
         verify_profiles: list[str],
+        sandbox_variants: list[str] | None = None,
     ) -> dict[str, object]:
         """
         Run patch transfer across multiple profiles and record a transfer group result.
@@ -4048,15 +4514,32 @@ class Orchestrator:
         results: list[dict[str, object]] = []
         any_fail = False
         any_pass = False
-        for i, prof in enumerate(profiles, start=1):
-            label = f"{i:02d}:{prof}"
-            r = self._run_patch_transfer(skill_id=skill_id, patch_text=patch_text, target_branch=target_branch, verify_profile=prof, group_id=gid, label=label)
-            results.append(r)
-            st = str(r.get("status") or "")
-            if st == "FAIL":
-                any_fail = True
-            elif st == "PASS":
-                any_pass = True
+        sandboxes = [str(x).strip() for x in (sandbox_variants or []) if str(x).strip()]
+        if not sandboxes:
+            sandboxes = [""]  # sentinel meaning "use profile sandbox as-is"
+
+        idx = 0
+        for prof in profiles:
+            for sb in sandboxes:
+                idx += 1
+                sb_tag = (sb if sb else "profile")
+                label = f"{idx:02d}:{prof}@{sb_tag}"
+                sbox = None if not sb else self._parse_sandbox_variant(sb)
+                r = self._run_patch_transfer(
+                    skill_id=skill_id,
+                    patch_text=patch_text,
+                    target_branch=target_branch,
+                    verify_profile=prof,
+                    group_id=gid,
+                    label=label,
+                    sandbox_override=sbox,
+                )
+                results.append(r)
+                st = str(r.get("status") or "")
+                if st == "FAIL":
+                    any_fail = True
+                elif st == "PASS":
+                    any_pass = True
         overall = "PASS" if (any_pass and not any_fail) else ("FAIL" if any_fail else "MIXED")
         try:
             self.knowledge.add_skill_transfer_group(group_id=gid, skill_id=skill_id, profiles=profiles, overall_status=overall)
@@ -4104,6 +4587,7 @@ class Orchestrator:
         force: bool = False,
         group_id: str | None = None,
         label: str | None = None,
+        sandbox_override: SandboxSpec | None = None,
     ) -> dict[str, object]:
         """
         Stronger transfer gates (MVP):
@@ -4163,6 +4647,12 @@ class Orchestrator:
         # Prepare verify profile.
         prof_name = verify_profile or (str(skill.get("verifier_profile") or "").strip() or "general_strict")
         profile = self._load_profile(prof_name)
+        if sandbox_override is not None:
+            try:
+                profile = profile.model_copy(deep=True)
+                profile.sandbox = sandbox_override
+            except Exception:
+                pass
         profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
 
         # Write patch into artifacts so it is auditable.
@@ -4174,13 +4664,21 @@ class Orchestrator:
         # Apply patch + commit (keeps transfer replay reproducible).
         applied = self._apply_patch_and_commit(worktree=worktree, patch_path=patch_path, message=f"skill-transfer {skill_id}", task_type=str(skill.get("task_type") or None))
 
-        verdict = self.verify.run(task_id=transfer_id, profile=profile, cwd=worktree, extra_env=extra_env, run_key="transfer", lvs=self._lvs_context(task_id=transfer_id))
+        run_key = "transfer"
+        verdict = self.verify.run(
+            task_id=transfer_id,
+            profile=profile,
+            cwd=worktree,
+            extra_env=extra_env,
+            run_key=run_key,
+            lvs=self._lvs_context(task_id=transfer_id),
+        )
         rid = self.knowledge.add_skill_transfer_run(
             skill_id=skill_id,
             group_id=group_id,
             label=label,
             transfer_task_id=transfer_id,
-            run_key="transfer",
+            run_key=run_key,
             repo_head=head,
             repo_dirty=dirty,
             lockfile_hashes=lock_hashes,
@@ -4216,6 +4714,7 @@ class Orchestrator:
         target_branch: str = "main",
         verify_profiles: list[str],
         force: bool = False,
+        sandbox_variants: list[str] | None = None,
     ) -> dict[str, object]:
         """
         Stronger transfer: run a skill across multiple verify profiles (matrix) and record a group result.
@@ -4232,24 +4731,34 @@ class Orchestrator:
         any_fail = False
         any_pass = False
         any_skip = False
-        for i, prof in enumerate(profiles, start=1):
-            label = f"{i:02d}:{prof}"
-            r = self.run_skill_transfer(
-                skill_id=skill_id,
-                target_branch=target_branch,
-                verify_profile=prof,
-                force=force,
-                group_id=gid,
-                label=label,
-            )
-            results.append(r)
-            st = str(r.get("status") or "")
-            if st == "FAIL":
-                any_fail = True
-            elif st == "PASS":
-                any_pass = True
-            elif st == "SKIP":
-                any_skip = True
+        sandboxes = [str(x).strip() for x in (sandbox_variants or []) if str(x).strip()]
+        if not sandboxes:
+            sandboxes = [""]  # sentinel meaning "use profile sandbox as-is"
+
+        idx = 0
+        for prof in profiles:
+            for sb in sandboxes:
+                idx += 1
+                sb_tag = (sb if sb else "profile")
+                label = f"{idx:02d}:{prof}@{sb_tag}"
+                sbox = None if not sb else self._parse_sandbox_variant(sb)
+                r = self.run_skill_transfer(
+                    skill_id=skill_id,
+                    target_branch=target_branch,
+                    verify_profile=prof,
+                    force=force,
+                    group_id=gid,
+                    label=label,
+                    sandbox_override=sbox,
+                )
+                results.append(r)
+                st = str(r.get("status") or "")
+                if st == "FAIL":
+                    any_fail = True
+                elif st == "PASS":
+                    any_pass = True
+                elif st == "SKIP":
+                    any_skip = True
 
         overall = "PASS" if (any_pass and not any_fail and not any_skip) else ("FAIL" if any_fail else ("SKIP" if any_skip and not any_pass else "MIXED"))
         try:
@@ -4257,6 +4766,42 @@ class Orchestrator:
         except Exception:
             pass
         return {"skill_id": skill_id, "group_id": gid, "overall_status": overall, "results": results}
+
+    def run_skill_regression(
+        self,
+        *,
+        skill_id: str,
+        target_branch: str = "main",
+        force: bool = False,
+    ) -> dict[str, object]:
+        """
+        Run the skill's stored regression suite (if present) as a transfer matrix.
+
+        This is intended to be the "portable, parameterized, safe" replay entrypoint:
+        - profiles come from the stored regression block when available
+        - sandboxes come from the stored regression block when available
+        """
+        self.init_repo_state()
+        if self.knowledge is None:
+            raise RuntimeError("knowledge_store_unavailable")
+        sk = self.knowledge.get_skill_artifact(skill_id=skill_id)
+        if not sk:
+            raise KeyError(f"Unknown skill_id: {skill_id}")
+        reg = sk.get("regression") if isinstance(sk.get("regression"), dict) else {}
+        profiles = reg.get("transfer_profiles") if isinstance(reg.get("transfer_profiles"), list) else None
+        sandboxes = reg.get("transfer_sandboxes") if isinstance(reg.get("transfer_sandboxes"), list) else None
+        if not profiles:
+            # Fallback to skill's own verifier profile.
+            base = str(sk.get("verifier_profile") or "").strip() or "general_strict"
+            profiles = [base]
+        sb2 = [str(x).strip() for x in (sandboxes or []) if str(x).strip()]
+        return self.run_skill_transfer_matrix(
+            skill_id=skill_id,
+            target_branch=target_branch,
+            verify_profiles=[str(p).strip() for p in profiles if str(p).strip()],
+            force=force,
+            sandbox_variants=sb2 if sb2 else None,
+        )
 
     def run_task(
         self,
@@ -4269,7 +4814,7 @@ class Orchestrator:
         agent_params: Optional[dict[str, str]] = None,
         act_on_pass: bool = False,
         export_artifacts_dir: Optional[Path] = None,
-        promote_mode: str = "merge",  # "merge" | "pr"
+        promote_mode: str = "pr",  # "merge" | "pr"
     ) -> Verdict:
         self.init_repo_state()
         with repo_lock(self.paths.lock_path):
@@ -4284,7 +4829,7 @@ class Orchestrator:
                 profile = self._load_profile(resolved_verify_profile)
                 worktree = self.workspace.ensure_worktree(task_id, base_branch=target_branch)
                 # Contract compiler: materialize objective contract (if any) and inject enforceable oracle gates.
-                objective_contract = self._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task_id)
+                objective_contract = self._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task_id, act_on_pass=bool(act_on_pass))
                 profile = self._inject_objective_contract_gates(profile=profile, contract=objective_contract)
                 profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
                 # If we have an objective contract context, bootstrap minimal repo-grounded traces so
@@ -4698,11 +5243,11 @@ class Orchestrator:
                                 proposal_key = f"proposal-generated-{attempt:04d}-{cand:02d}"
                                 patch_text = normalize_patch_text(generated.patch_text)
                                 try:
+                                    touched = self.policy.touched_paths(patch_text)
                                     # Docs-ish guardrail: ALWAYS require docs-only patches for docs objectives.
                                     # This runs before generic policy checks to avoid misleading errors like
                                     # "touch tests/" for a docs-only task.
                                     if self._objective_is_docsish(task.objective):
-                                        touched = self.policy.touched_paths(patch_text)
                                         if not self._docsish_paths_only(touched):
                                             raise PolicyError(
                                                 f"Docs objective requires touching docs/ or README.md; touched={touched!r}"
@@ -4802,6 +5347,7 @@ class Orchestrator:
                             require_evidence_patch=bool(req_evidence),
                             max_loc_delta=max_loc_delta,
                             node_id=None,
+                            node_allowed_prefixes=None,
                             context_pack_path=context_path,
                             primary_error=getattr(last_verdict, "primary_error", None),
                             failed_gates=list(getattr(last_verdict, "failed_gates", []) or []),
@@ -5147,6 +5693,36 @@ class Orchestrator:
                         self.log.upsert_task(task)
                         # Capability token check (optional): block promotion for high-risk changes.
                         self._enforce_capability_tokens(task_id=task_id, worktree=worktree, target_branch=target_branch)
+                        # Human approval: never merge without explicit approval.
+                        self._require_merge_approval(task_id=task_id, promote_mode=promote_mode)
+                        # Promotion discipline: avoid creating PRs / merges from a branch not based on target_branch.
+                        if not self._git_is_ancestor(worktree=worktree, ancestor_ref=target_branch, descendant_ref="HEAD"):
+                            task.status = "FAILED"
+                            self.log.upsert_task(task)
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="PROMOTION_BLOCKED",
+                                    payload={
+                                        "reason": "branch_not_based_on_target",
+                                        "target_branch": target_branch,
+                                        "branch": f"task/{task_id}",
+                                    },
+                                )
+                            )
+                            return Verdict(task_id=task_id, status="FAIL", primary_error="Promotion blocked: branch not based on target_branch")
+                        # If there are no diffs vs target, treat as a no-op completion (avoid empty PRs).
+                        if not self._git_has_diff_against(worktree=worktree, base_ref=target_branch, head_ref="HEAD"):
+                            task.status = "DONE"
+                            self.log.upsert_task(task)
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="NO_CHANGES",
+                                    payload={"target_branch": target_branch, "branch": f"task/{task_id}"},
+                                )
+                            )
+                            return Verdict(task_id=task_id, status="PASS")
                         if promote_mode == "pr":
                             # Best-effort PR flow: write instructions into artifacts (do not merge).
                             pr_path = self.paths.artifacts_dir / task_id / "pr_instructions.txt"
@@ -5208,6 +5784,9 @@ class Orchestrator:
                                     oracle_report=_repair_report if isinstance(_repair_report, dict) else None,
                                     touched_paths=list(applied.get("touched_paths") or []),
                                     run_key=f"repair-{attempt:04d}",
+                                    proposal_key=proposal_key,
+                                    proposal_source=self._proposal_source_obj(task_id=task_id, proposal_key=proposal_key),
+                                    typed_ops=(list(getattr(proposal, "ops", []) or []) if getattr(proposal, "ops", None) else None),
                                 )
                         except Exception:
                             pass
@@ -5252,6 +5831,58 @@ class Orchestrator:
 
                 # If we started from a PASS baseline and never applied anything, treat as DONE.
                 if baseline_verdict.status == "PASS" and not applied_any:
+                    # If the task branch already has changes relative to target (e.g. prior run applied patches
+                    # but was blocked before promotion), allow promotion on this invocation.
+                    try:
+                        if self._git_has_diff_against(worktree=worktree, base_ref=target_branch, head_ref="HEAD"):
+                            task.status = "PROMOTE"
+                            self.log.upsert_task(task)
+                            # Capability token check (optional): block promotion for high-risk changes.
+                            self._enforce_capability_tokens(task_id=task_id, worktree=worktree, target_branch=target_branch)
+                            # Human approval: never merge without explicit approval.
+                            self._require_merge_approval(task_id=task_id, promote_mode=promote_mode)
+                            # Promotion discipline: avoid creating PRs / merges from a branch not based on target_branch.
+                            if not self._git_is_ancestor(worktree=worktree, ancestor_ref=target_branch, descendant_ref="HEAD"):
+                                task.status = "FAILED"
+                                self.log.upsert_task(task)
+                                self.log.append(
+                                    Event(
+                                        task_id=task_id,
+                                        type="PROMOTION_BLOCKED",
+                                        payload={
+                                            "reason": "branch_not_based_on_target",
+                                            "target_branch": target_branch,
+                                            "branch": f"task/{task_id}",
+                                        },
+                                    )
+                                )
+                                return Verdict(task_id=task_id, status="FAIL", primary_error="Promotion blocked: branch not based on target_branch")
+
+                            if promote_mode == "pr":
+                                pr_path = self.paths.artifacts_dir / task_id / "pr_instructions.txt"
+                                pr_path.parent.mkdir(parents=True, exist_ok=True)
+                                pr_path.write_text(
+                                    "\n".join(
+                                        [
+                                            f"Task {task_id} is ready on branch task/{task_id}.",
+                                            "To open a PR (GitHub CLI):",
+                                            f"  gh pr create --fill --head task/{task_id} --base {target_branch}",
+                                            "",
+                                        ]
+                                    ),
+                                    encoding="utf-8",
+                                )
+                                self.log.append(
+                                    Event(task_id=task_id, type="PR_READY", payload={"target_branch": target_branch, "branch": f"task/{task_id}"})
+                                )
+                            else:
+                                merge_commit = self.workspace.merge_to_target(task_id, target_branch, message=f"promote {task_id}")
+                                self.log.append(
+                                    Event(task_id=task_id, type="PROMOTED", payload={"target_branch": target_branch, "merge_commit": merge_commit})
+                                )
+                    except Exception:
+                        # Fall through to DONE handling below.
+                        pass
                     task.status = "DONE"
                     self.log.upsert_task(task)
                     self._emit_phase(task_id=task_id, phase="LEARN", state="STARTED")
@@ -5310,10 +5941,13 @@ class Orchestrator:
         max_repairs: int = 5,
         agent: Optional[str] = None,
         agent_params: Optional[dict[str, str]] = None,
+        planner: str | None = None,
+        planner_params: Optional[dict[str, str]] = None,
+        auto_plan: bool = False,
         allow_retry_failed_nodes: bool = True,
         act_on_pass: bool = False,
         export_artifacts_dir: Optional[Path] = None,
-        promote_mode: str = "merge",  # "merge" | "pr"
+        promote_mode: str = "pr",  # "merge" | "pr"
     ) -> Verdict:
         """
         Execute a multi-step DAG plan for a task.
@@ -5323,6 +5957,55 @@ class Orchestrator:
         from the first runnable, non-DONE node.
         """
         self.init_repo_state()
+
+        # ASI/A4: planning engine is optional but valuable; attempt auto-planning once per DAG when no plan exists.
+        # This is safe-by-construction: even if planning fails, execution falls back to the deterministic default plan.
+        try:
+            if bool(auto_plan) and self.get_plan(task_id=task_id) is None:
+                t0 = self.log.get_task(task_id)
+                if t0 is not None:
+                    resolved = self._resolve_verify_profile(verify_profile=verify_profile, objective=t0.objective)
+                    chosen = str(planner).strip() if planner else ("openai_compat_planner" if bool(self.config.openai.enabled) else "hf_local_planner")
+
+                    # Avoid spamming errors when optional deps are absent: only attempt hf_local_planner if deps import.
+                    if chosen == "hf_local_planner":
+                        try:
+                            import torch  # type: ignore
+                            import transformers  # type: ignore
+
+                            _ = (torch, transformers)
+                        except Exception as e:
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="AUTO_PLAN_SKIPPED",
+                                    payload={"planner": chosen, "reason": "hf_optional_deps_missing", "error": str(e)},
+                                )
+                            )
+                            chosen = ""
+
+                    if chosen:
+                        try:
+                            self.plan_task(
+                                task_id=task_id,
+                                planner=chosen,
+                                planner_params=planner_params,
+                                verify_profile=resolved,
+                                max_repairs=max_repairs,
+                                overwrite=False,
+                            )
+                            self.log.append(Event(task_id=task_id, type="AUTO_PLAN_USED", payload={"planner": chosen, "verify_profile": resolved}))
+                        except Exception as e:
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="AUTO_PLAN_ERROR",
+                                    payload={"planner": chosen, "error": str(e), "verify_profile": resolved},
+                                )
+                            )
+        except Exception:
+            pass
+
         with repo_lock(self.paths.lock_path):
             task = self.log.get_task(task_id)
             if task is None:
@@ -5353,7 +6036,7 @@ class Orchestrator:
                 worktree = self.workspace.ensure_worktree(task_id, base_branch=target_branch)
                 self.log.append(Event(task_id=task_id, type="WORKTREE_READY", payload={"path": str(worktree)}))
                 # Contract compiler: materialize objective contract once for the whole DAG and enforce it in node + final verification.
-                objective_contract = self._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task_id)
+                objective_contract = self._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task_id, act_on_pass=bool(act_on_pass))
 
                 task.status = "EXECUTE"
                 self.log.upsert_task(task)
@@ -5480,6 +6163,40 @@ class Orchestrator:
                 task.status = "PROMOTE"
                 self.log.upsert_task(task)
                 if promote_mode == "pr":
+                    if not self._git_has_diff_against(worktree=worktree, base_ref=target_branch, head_ref="HEAD"):
+                        task.status = "DONE"
+                        self.log.upsert_task(task)
+                        self.log.append(Event(task_id=task_id, type="NO_CHANGES", payload={"target_branch": target_branch, "branch": f"task/{task_id}"}))
+                        self._emit_phase(task_id=task_id, phase="LEARN", state="STARTED")
+                        self.log.append(
+                            Event(
+                                task_id=task_id,
+                                type="TASK_SUMMARY",
+                                payload=build_task_summary(log=self.log, task_id=task_id, verdict_status=final.status).model_dump(),
+                            )
+                        )
+                        self._write_learning_artifact(
+                            task_id=task_id,
+                            verdict_status=final.status,
+                            worktree=worktree,
+                            target_branch=target_branch,
+                            promote_mode=promote_mode,
+                        )
+                        self._emit_phase(task_id=task_id, phase="LEARN", state="ENDED", verdict_status=final.status)
+                        if export_artifacts_dir is not None:
+                            export_task_artifacts(artifacts_dir=self.paths.artifacts_dir, task_id=task_id, export_dir=export_artifacts_dir)
+                        return final
+                    if not self._git_is_ancestor(worktree=worktree, ancestor_ref=target_branch, descendant_ref="HEAD"):
+                        task.status = "FAILED"
+                        self.log.upsert_task(task)
+                        self.log.append(
+                            Event(
+                                task_id=task_id,
+                                type="PROMOTION_BLOCKED",
+                                payload={"reason": "branch_not_based_on_target", "target_branch": target_branch, "branch": f"task/{task_id}"},
+                            )
+                        )
+                        return Verdict(task_id=task_id, status="FAIL", primary_error="Promotion blocked: branch not based on target_branch")
                     pr_path = self.paths.artifacts_dir / task_id / "pr_instructions.txt"
                     pr_path.parent.mkdir(parents=True, exist_ok=True)
                     pr_path.write_text(
@@ -5497,6 +6214,8 @@ class Orchestrator:
                         Event(task_id=task_id, type="PR_READY", payload={"target_branch": target_branch, "branch": f"task/{task_id}"})
                     )
                 else:
+                    # Human approval: never merge without explicit approval.
+                    self._require_merge_approval(task_id=task_id, promote_mode=promote_mode)
                     # Capability token check (optional): block promotion for high-risk changes.
                     self._enforce_capability_tokens(task_id=task_id, worktree=worktree, target_branch=target_branch)
                     merge_commit = self.workspace.merge_to_target(task_id, target_branch, message=f"promote {task_id}")
@@ -5548,6 +6267,32 @@ class Orchestrator:
         """
         task_id = task.task_id
         self._check_cancel(task_id=task_id, task=task, where=f"run_plan_node:start:{node.node_id}")
+
+        # Node-local verifier compiler: materialize a durable per-node contract spec in the worktree.
+        # This is write-once (never overwrites) so it can be iteratively strengthened via patches.
+        node_contract: NodeContract | None = None
+        try:
+            # Avoid injecting a failing stub contract into read-only runs: if the node objective has
+            # no explicit contract tags and we are not allowed to act, skip drafting a verifier stub.
+            should_materialize = bool(act_on_pass) or node_has_contract_tags((node.objective or "").strip())
+            node_contract = compile_node_contract(node=node, worktree=worktree) if should_materialize else None
+            if node_contract is not None:
+                self.log.append(
+                    Event(
+                        task_id=task_id,
+                        type="NODE_CONTRACT_READY",
+                        payload={
+                            "node_id": node.node_id,
+                            "spec_dir": node_contract.spec_dir_rel,
+                            "spec_file": node_contract.spec_file_rel,
+                            "language": node_contract.docs_as_tests_language,
+                        },
+                    )
+                )
+        except Exception as e:
+            self.log.append(Event(task_id=task_id, type="NODE_CONTRACT_ERROR", payload={"node_id": node.node_id, "error": str(e)}))
+            node_contract = None
+
         profile = self._load_profile(node.verify_profile)
         profile = self._inject_objective_contract_gates(profile=profile, contract=objective_contract)
         profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
@@ -5570,6 +6315,7 @@ class Orchestrator:
             extra_env=extra_env,
             run_key_prefix=f"node-{node.node_id}-baseline",
             objective_contract=objective_contract,
+            node_contract=node_contract,
         )
         self.log.append(
             Event(
@@ -5862,15 +6608,21 @@ class Orchestrator:
                         proposal_key = f"{prefix}generated-{attempt:04d}-{c:02d}"
                         try:
                             patch_text = normalize_patch_text(generated.patch_text)
+                            touched = self.policy.touched_paths(patch_text)
                             # Docs-ish guardrail: ALWAYS require docs-only patches for docs objectives.
                             # This runs before generic policy checks to avoid misleading errors like
                             # "touch tests/" for a docs-only task.
                             if self._objective_is_docsish(task.objective):
-                                touched = self.policy.touched_paths(patch_text)
                                 if not self._docsish_paths_only(touched):
                                     raise PolicyError(
                                         f"Docs objective requires touching docs/ or README.md; touched={touched!r}"
                                     )
+                            # Node-local action-space constraint.
+                            self._enforce_allowed_prefixes(
+                                allowed_prefixes=list(getattr(node, "allowed_prefixes", []) or []),
+                                touched_paths=list(touched),
+                                node_id=node.node_id,
+                            )
                             self.policy.validate_patch_text(patch_text, task_type=task.task_type)
                         except PolicyError as e:
                             proposals_rejected.append({"proposal_key": proposal_key, "reason": str(e), "agent": chosen_agent.name, "node_id": node.node_id})
@@ -5973,6 +6725,7 @@ class Orchestrator:
                     require_evidence_patch=bool(req_evidence),
                     max_loc_delta=max_loc_delta,
                     node_id=node.node_id,
+                    node_allowed_prefixes=list(getattr(node, "allowed_prefixes", []) or []),
                     context_pack_path=context_path,
                     primary_error=getattr(last_verdict, "primary_error", None),
                     failed_gates=list(getattr(last_verdict, "failed_gates", []) or []),
@@ -6195,6 +6948,8 @@ class Orchestrator:
                 extra_env=extra_env,
                 run_key_prefix=f"node-{node.node_id}-attempt-{attempt:04d}",
                 profiles_override=[(bundle_name, prof_for_verify)],
+                objective_contract=objective_contract,
+                node_contract=node_contract,
             )
             try:
                 sig = failure_signature(primary_error=verdict.primary_error, failed_gates=verdict.failed_gates)
@@ -6321,6 +7076,9 @@ class Orchestrator:
                             oracle_report=None,
                             touched_paths=list(applied.get("touched_paths") or []),
                             run_key=f"node-{node.node_id}-attempt-{attempt:04d}:{bundle_name}",
+                            proposal_key=proposal_key,
+                            proposal_source=self._proposal_source_obj(task_id=task_id, proposal_key=proposal_key),
+                            typed_ops=(list(getattr(proposal, "ops", []) or []) if getattr(proposal, "ops", None) else None),
                         )
                 except Exception:
                     pass

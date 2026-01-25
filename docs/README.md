@@ -8,6 +8,7 @@
 - `reference/BUDGET.md`
 - `reference/DASHBOARD.md`
 - `reference/ARTIFACTS.md`
+- `reference/SEARCH_SCHEDULER.md` (how search/allocation/gate scheduling works today; gaps vs `ASI.md`)
 
 ### Development
 

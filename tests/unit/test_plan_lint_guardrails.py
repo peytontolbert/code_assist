@@ -156,3 +156,37 @@ def test_plan_lint_rejects_no_gates_outside_retrieve(tmp_path: Path) -> None:
     assert res.ok is False
     assert any(e.get("code") == "no_gates_not_allowed" for e in res.errors)
 
+
+def test_plan_lint_rejects_unknown_dependencies(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+    (repo / ".code_assist" / "profiles" / "default.json").write_text('{"name":"default","gates":[]}', encoding="utf-8")
+
+    from code_assist.orchestrator.models import Task as TaskModel
+    from code_assist.orchestrator.models import TaskPlan
+    from code_assist.orchestrator.plan_lint import lint_plan
+
+    plan = TaskPlan.model_validate(
+        {
+            "version": 1,
+            "task_id": "T-0001",
+            "nodes": [
+                {
+                    "node_id": "a",
+                    "title": "A",
+                    "objective": "A",
+                    "depends_on": ["missing"],
+                    "verify_profile": "default",
+                    "budget": {"max_repairs": 0, "candidates_per_attempt": 1, "agent": None, "agent_params": {}},
+                    "acceptance_criteria": ["ok"],
+                }
+            ],
+            "notes": [],
+        }
+    )
+    res = lint_plan(task=TaskModel(task_id="T-0001", objective="x", task_type="chore"), plan=plan, profiles_dir=repo / ".code_assist" / "profiles")
+    assert res.ok is False
+    assert any(e.get("code") == "unknown_dependency" for e in res.errors)
+

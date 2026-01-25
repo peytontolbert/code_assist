@@ -33,5 +33,8 @@ def test_skill_artifact_roundtrip_and_retrieval(tmp_path: Path) -> None:
     assert isinstance(top["contract"], dict)
     assert isinstance(top["preconditions"], dict)
     assert isinstance(top["replay"], dict)
+    assert isinstance(top.get("template"), dict)
+    assert isinstance(top.get("regression"), dict)
+    assert isinstance(top.get("proof"), dict)
 
 

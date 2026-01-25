@@ -42,7 +42,7 @@ def test_speclint_gate_writes_report_and_questions(tmp_path: Path) -> None:
             GateSpec(
                 name="speclint",
                 type="spec_lint",
-                spec_lint=SpecLintGateSpec(spec_dirs=["docs/spec"]),
+                spec_lint=SpecLintGateSpec(spec_dirs=["spec"]),
             )
         ],
     )
@@ -59,6 +59,37 @@ def test_speclint_gate_writes_report_and_questions(tmp_path: Path) -> None:
     assert qs["questions"], "expected auto-questions"
 
 
+def test_speclint_missing_specs_can_skip_when_configured(tmp_path: Path) -> None:
+    """
+    If a repo hasn't adopted the spec/ convention yet (no markdown specs found),
+    SpecLint can be configured to report but not fail the suite (treat as "missing").
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write(repo / "src" / "demo.py", "def api(x: int) -> int:\n    return x\n")
+
+    artifacts = tmp_path / "artifacts"
+    runner = VerificationRunner(artifacts)
+    profile = VerifyProfile(
+        name="speclint_only_missing_ok",
+        gates=[
+            GateSpec(
+                name="speclint",
+                type="spec_lint",
+                spec_lint=SpecLintGateSpec(spec_dirs=["spec"], missing_policy="skip", auto_questions=False, blocking_questions=False),
+                hard=True,
+            )
+        ],
+    )
+    verdict = runner.run(task_id="T-0001", profile=profile, cwd=repo, run_key="baseline")
+    assert verdict.status == "PASS"
+    assert verdict.gate_results and verdict.gate_results[0].status == "SKIP"
+    oracle_dir = artifacts / "T-0001" / "oracle" / "spec_lint" / "speclint"
+    report = json.loads((oracle_dir / "spec_lint_report.json").read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert report["stats"]["spec_files"] == 0
+
+
 def test_orchestrator_blocks_on_speclint_questions(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_clean_repo(repo)
@@ -73,7 +104,7 @@ def test_orchestrator_blocks_on_speclint_questions(tmp_path: Path) -> None:
                 "name": "speclint",
                 "type": "spec_lint",
                 "cmd": [],
-                "spec_lint": {"spec_dirs": ["docs/spec"], "auto_questions": True, "blocking_questions": True},
+                "spec_lint": {"spec_dirs": ["spec"], "auto_questions": True, "blocking_questions": True},
                 "hard": True,
             }
         ],

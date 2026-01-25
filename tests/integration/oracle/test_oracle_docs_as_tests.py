@@ -18,7 +18,7 @@ def test_docs_as_tests_compiler_extracts_blocks_and_generates_pytest_files(tmp_p
     repo = tmp_path / "repo"
     repo.mkdir()
     _write(
-        repo / "docs" / "spec" / "demo.md",
+        repo / "spec" / "demo.md",
         "\n".join(
             [
                 "# Demo",
@@ -36,7 +36,7 @@ def test_docs_as_tests_compiler_extracts_blocks_and_generates_pytest_files(tmp_p
     )
 
     out_dir = repo / ".code_assist" / "oracle" / "docs_as_tests" / "generated"
-    res = compile_docs_as_tests(repo_root=repo, spec_dirs=["docs/spec"], out_dir=out_dir, tags=["ACCEPTANCE"])
+    res = compile_docs_as_tests(repo_root=repo, spec_dirs=["spec"], out_dir=out_dir, tags=["ACCEPTANCE"])
     assert len(res.blocks) == 1
     assert res.blocks[0].block_id == "demo_pass"
     assert len(res.generated_files) == 1
@@ -48,7 +48,7 @@ def test_docs_as_tests_compiler_can_generate_node_test_files(tmp_path: Path) -> 
     repo = tmp_path / "repo"
     repo.mkdir()
     _write(
-        repo / "docs" / "spec" / "demo.md",
+        repo / "spec" / "demo.md",
         "\n".join(
             [
                 "# Demo",
@@ -68,7 +68,7 @@ def test_docs_as_tests_compiler_can_generate_node_test_files(tmp_path: Path) -> 
         + "\n",
     )
     out_dir = repo / ".code_assist" / "oracle" / "docs_as_tests" / "generated_js"
-    res = compile_docs_as_tests(repo_root=repo, spec_dirs=["docs/spec"], out_dir=out_dir, tags=["ACCEPTANCE"], language="javascript")
+    res = compile_docs_as_tests(repo_root=repo, spec_dirs=["spec"], out_dir=out_dir, tags=["ACCEPTANCE"], language="javascript")
     assert len(res.blocks) == 1
     assert len(res.generated_files) == 1
     gen = Path(res.generated_files[0])
@@ -99,7 +99,7 @@ def test_verification_docs_as_tests_gate_runs_pytest_and_writes_oracle_artifacts
 
     # Passing case: has a python snippet.
     _write(
-        repo / "docs" / "spec" / "demo.md",
+        repo / "spec" / "demo.md",
         "\n".join(
             [
                 "ACCEPTANCE: ok",
@@ -119,7 +119,7 @@ def test_verification_docs_as_tests_gate_runs_pytest_and_writes_oracle_artifacts
                 name="acceptance",
                 cmd=[],
                 type="docs_as_tests",
-                docs_as_tests=DocsAsTestsGateSpec(spec_dirs=["docs/spec"], out_dir=".code_assist/oracle/docs_as_tests/generated"),
+                docs_as_tests=DocsAsTestsGateSpec(spec_dirs=["spec"], out_dir=".code_assist/oracle/docs_as_tests/generated"),
             )
         ],
     )
@@ -131,7 +131,7 @@ def test_verification_docs_as_tests_gate_runs_pytest_and_writes_oracle_artifacts
     # Failing case: missing snippet -> compiler generates a failing test.
     repo2 = tmp_path / "repo2"
     repo2.mkdir()
-    _write(repo2 / "docs" / "spec" / "demo.md", "ACCEPTANCE: missing\n\n(no snippet)\n")
+    _write(repo2 / "spec" / "demo.md", "ACCEPTANCE: missing\n\n(no snippet)\n")
     verdict2 = runner.run(task_id="T-0002", profile=profile, cwd=repo2)
     assert verdict2.status == "FAIL"
     assert "acceptance" in verdict2.failed_gates
@@ -146,7 +146,7 @@ def test_verification_docs_as_tests_gate_runs_node_test_for_javascript(tmp_path:
     repo = tmp_path / "repo"
     repo.mkdir()
     _write(
-        repo / "docs" / "spec" / "demo.md",
+        repo / "spec" / "demo.md",
         "\n".join(
             [
                 "ACCEPTANCE: ok_js",
@@ -170,7 +170,7 @@ def test_verification_docs_as_tests_gate_runs_node_test_for_javascript(tmp_path:
                 cmd=[],
                 type="docs_as_tests",
                 docs_as_tests=DocsAsTestsGateSpec(
-                    spec_dirs=["docs/spec"],
+                    spec_dirs=["spec"],
                     out_dir=".code_assist/oracle/docs_as_tests/generated_js",
                     language="javascript",
                 ),

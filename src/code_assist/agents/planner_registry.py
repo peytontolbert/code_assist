@@ -5,6 +5,7 @@ from importlib import metadata
 from typing import Callable, Optional
 
 from code_assist.agents.plan_base import PlanAgent
+from code_assist.agents.hf_local_planner import HFLocalPlannerAgent
 from code_assist.agents.mock_planner import MockPlannerAgent
 from code_assist.agents.openai_compat_planner import OpenAICompatPlannerAgent
 
@@ -37,6 +38,7 @@ class PlannerRegistry:
     def _load_builtins(self) -> None:
         self.register("mock_planner", lambda _params: MockPlannerAgent(), source="builtin")
         self.register("openai_compat_planner", lambda params: OpenAICompatPlannerAgent.from_env_or_params(params), source="builtin")
+        self.register("hf_local_planner", lambda params: HFLocalPlannerAgent.from_params(params), source="builtin")
 
     def _load_plugins(self) -> None:
         try:

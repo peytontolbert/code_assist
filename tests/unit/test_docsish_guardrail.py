@@ -48,8 +48,8 @@ def test_docsish_objective_rejects_non_docs_patches_even_when_baseline_fails(git
     repo = git_repo
 
     # Ensure baseline docs_strict will FAIL deterministically (SpecLint MISSING_EDGE_CASE_TABLE).
-    (repo / "docs" / "spec").mkdir(parents=True, exist_ok=True)
-    (repo / "docs" / "spec" / "x.md").write_text(
+    (repo / "spec").mkdir(parents=True, exist_ok=True)
+    (repo / "spec" / "x.md").write_text(
         "\n".join(
             [
                 "# demo spec",
@@ -68,7 +68,7 @@ def test_docsish_objective_rejects_non_docs_patches_even_when_baseline_fails(git
     (repo / "src").mkdir(parents=True, exist_ok=True)
     (repo / "src" / "demo.py").write_text("def demo() -> str:\n    return 'ok'\n", encoding="utf-8")
     _run(["git", "add", "-A"], repo)
-    _run(["git", "commit", "-m", "add docs/spec + src demo"], repo)
+    _run(["git", "commit", "-m", "add spec + src demo"], repo)
 
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()

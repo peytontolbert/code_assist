@@ -19,6 +19,10 @@ class WorkItem:
     max_repairs: int = 5
     agent: str | None = None
     act_on_pass: bool = False
+    # DAG planning controls (optional; ignored for task-run).
+    auto_plan: bool = True
+    planner: str | None = None
+    planner_params: dict[str, str] | None = None
 
     def model_dump(self) -> dict[str, Any]:
         return {
@@ -30,10 +34,23 @@ class WorkItem:
             "max_repairs": self.max_repairs,
             "agent": self.agent,
             "act_on_pass": bool(self.act_on_pass),
+            "auto_plan": bool(self.auto_plan),
+            "planner": self.planner,
+            "planner_params": dict(self.planner_params or {}),
         }
 
     @classmethod
     def model_validate(cls, obj: dict[str, Any]) -> "WorkItem":
+        # planner_params: keep only string:string for safety/back-compat with arbitrary JSON edits.
+        raw_pp = obj.get("planner_params")
+        pp: dict[str, str] = {}
+        if isinstance(raw_pp, dict):
+            for k, v in raw_pp.items():
+                if not isinstance(k, str):
+                    continue
+                if v is None:
+                    continue
+                pp[str(k)] = str(v)
         return cls(
             repo=str(obj["repo"]),
             task_id=str(obj["task_id"]),
@@ -43,6 +60,9 @@ class WorkItem:
             max_repairs=int(obj.get("max_repairs") or 5),
             agent=(str(obj["agent"]) if obj.get("agent") is not None else None),
             act_on_pass=bool(obj.get("act_on_pass") or False),
+            auto_plan=bool(obj.get("auto_plan") if obj.get("auto_plan") is not None else True),
+            planner=(str(obj["planner"]) if obj.get("planner") is not None else None),
+            planner_params=(pp if pp else None),
         )
 
 

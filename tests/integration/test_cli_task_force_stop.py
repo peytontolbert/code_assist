@@ -37,10 +37,10 @@ def test_cli_task_force_stop_marks_task_terminal_and_appends_event(tmp_path: Pat
 
     created = runner.invoke(
         app,
-        ["task-create", "--repo", str(repo), "--objective", "Test objective", "--task-type", "bugfix"],
+        ["task-create", "--repo", str(repo), "--objective", "Test objective", "--task-type", "bugfix", "--no-run"],
     )
     assert created.exit_code == 0, created.stdout
-    task = json.loads(created.stdout)
+    task = json.loads(created.stdout)["task"]
     task_id = task["task_id"]
 
     force = runner.invoke(
@@ -71,11 +71,11 @@ def test_cli_task_force_stop_is_repeatable(tmp_path: Path) -> None:
     runner.invoke(app, ["init", "--repo", str(repo)])
 
     t1 = json.loads(
-        runner.invoke(app, ["task-create", "--repo", str(repo), "--objective", "A", "--task-type", "chore"]).stdout
-    )["task_id"]
+        runner.invoke(app, ["task-create", "--repo", str(repo), "--objective", "A", "--task-type", "chore", "--no-run"]).stdout
+    )["task"]["task_id"]
     t2 = json.loads(
-        runner.invoke(app, ["task-create", "--repo", str(repo), "--objective", "B", "--task-type", "chore"]).stdout
-    )["task_id"]
+        runner.invoke(app, ["task-create", "--repo", str(repo), "--objective", "B", "--task-type", "chore", "--no-run"]).stdout
+    )["task"]["task_id"]
 
     force = runner.invoke(
         app,

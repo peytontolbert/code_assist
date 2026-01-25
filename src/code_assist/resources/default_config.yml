@@ -32,7 +32,7 @@ domain_knowledge:
     - "rfc/**/*.md"
     - "README.md"
   always_include_globs:
-    - "docs/spec/**/*.md"
+    - "spec/**/*.md"
     - "spec/**/*.md"
     - "README.md"
   tracked_only: true
@@ -44,7 +44,7 @@ domain_knowledge:
 
 orchestrator_docs:
   enabled: true
-  # AI-generated docs/specs stored under .code_assist/ (not git-tracked).
+  # AI-generated specs stored under .code_assist/ (not git-tracked).
   root_dir: ".code_assist/orchestrator_docs"
   include_globs: ["**/*.md", "**/*.txt", "**/*.json"]
   max_files: 15

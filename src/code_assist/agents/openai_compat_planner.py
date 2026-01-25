@@ -197,7 +197,7 @@ class OpenAICompatPlannerAgent(PlanAgent):
         tt = (task_type or "").strip().lower()
         if tt in {"bugfix", "feature"}:
             policy_hint = (
-                "- For bugfix/feature, set allowed_prefixes per node (e.g., src/, tests/, docs/spec/).\n"
+                "- For bugfix/feature, set allowed_prefixes per node (e.g., src/, tests/, spec/).\n"
                 "- Keep nodes verifiable: acceptance_criteria must be measurable.\n"
             )
 

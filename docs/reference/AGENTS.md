@@ -18,6 +18,7 @@ code-assist agent-list
 
 - `mock_planner`: deterministic planner (tests/demos)
 - `openai_compat_planner`: OpenAI-compatible planner
+- `hf_local_planner`: local HuggingFace/transformers planner (optional, requires `.[hf]`)
 
 List planners:
 
@@ -33,7 +34,33 @@ Install optional deps:
 python -m pip install -e '.[hf]'
 ```
 
-You’ll also need a compatible `torch` install for your platform/CUDA stack.
+This installs `transformers` + a baseline `torch` (typically CPU wheels via PyPI). For CUDA/GPU builds, install/override `torch` following PyTorch’s instructions for your platform.
+
+#### Environment note (common pitfall)
+
+`hf_local` runs **inside the same Python environment as the `code-assist` process** (it imports `torch`/`transformers` in-process).
+
+This is separate from the orchestrator’s **verification venvs** (created/reused under `.code_assist/venvs` via `python_env_prepare`), which are used to run gates like `pytest` and do **not** provide packages to `hf_local`.
+
+If you have another application/environment (e.g. a conda env) where `transformers` works, but `code-assist` logs `hf_local requires optional deps: transformers + torch`, you’re almost certainly running `code-assist` from a different Python env than the one you tested.
+
+Quick diagnostics:
+
+```bash
+which code-assist
+python -c "import sys; print(sys.executable)"
+python -c "import torch, transformers; print('torch', torch.__version__, 'transformers', transformers.__version__)"
+```
+
+If you use conda, make sure you install and run `code-assist` from the same activated environment that has `torch`/`transformers`:
+
+```bash
+conda activate <your-env>
+python -m pip install -e '.[hf]'
+code-assist agent-list
+```
+
+If you want to avoid using (or modifying) a personal conda env, the recommended approach is to create a **dedicated** environment just for `code-assist` (either a venv or a dedicated conda env) and install `.[hf]` there.
 
 The agent is configured to use `cache_dir=/data/checkpoints` and to prefer local files only.
 Default model is `meta-llama/Llama-3.2-3B-Instruct` (since it exists in `/data/checkpoints`).

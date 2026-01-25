@@ -80,7 +80,7 @@ def test_orchestrator_injects_objective_contract_gates(tmp_path: Path) -> None:
     )
     task = orch.create_task(objective=objective, task_type="bugfix")
     worktree = repo
-    contract = orch._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task.task_id)  # type: ignore[attr-defined]
+    contract = orch._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task.task_id, act_on_pass=True)  # type: ignore[attr-defined]
     prof = orch._load_profile("general_strict")
     prof2 = orch._inject_objective_contract_gates(profile=prof, contract=contract)  # type: ignore[attr-defined]
     names = [g.name for g in prof2.gates]

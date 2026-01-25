@@ -34,8 +34,37 @@ class WorkspaceManager:
             # Fall back to current branch if caller passed something that doesn't exist.
             base_branch = current_branch(self.repo)
 
-        # Create new branch from base branch and add worktree.
-        git(self.repo, ["worktree", "add", "-b", branch, str(wt_path), base_branch])
+        def _is_ancestor(ancestor_ref: str, descendant_ref: str) -> bool:
+            try:
+                proc = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", str(ancestor_ref), str(descendant_ref)],
+                    cwd=str(self.repo),
+                    capture_output=True,
+                    text=True,
+                )
+                return proc.returncode == 0
+            except Exception:
+                return False
+
+        # Create/attach worktree.
+        #
+        # IMPORTANT: task branches can exist even when artifacts/worktrees were pruned or a prior run
+        # was interrupted. In that case, `git worktree add -b <branch> ...` fails with:
+        #   "fatal: a branch named '<branch>' already exists"
+        #
+        # If the branch already exists, add the worktree from that branch (no -b).
+        if branch_exists(self.repo, branch):
+            # If the existing task branch is NOT based on base_branch, it is almost certainly a stale
+            # branch from a prior DB reset / copied repo state. Recreate it from base_branch to keep
+            # promotion discipline consistent.
+            if not _is_ancestor(base_branch, branch):
+                git(self.repo, ["branch", "-D", branch])
+                git(self.repo, ["worktree", "add", "-b", branch, str(wt_path), base_branch])
+            else:
+                git(self.repo, ["worktree", "add", str(wt_path), branch])
+        else:
+            # Create new branch from base branch and add worktree.
+            git(self.repo, ["worktree", "add", "-b", branch, str(wt_path), base_branch])
         return wt_path
 
     def remove_worktree(self, task_id: str) -> None:

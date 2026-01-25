@@ -64,7 +64,7 @@ domain_knowledge:
     - rfc/**/*.md
     - README.md
   always_include_globs:
-    - docs/spec/**/*.md
+    - spec/**/*.md
     - spec/**/*.md
     - README.md
   tracked_only: true
@@ -145,7 +145,7 @@ stuckness_guardrail:
 
 ### Orchestrator docs (AI-generated, self-produced)
 
-`orchestrator_docs` is a separate channel for **orchestrator-generated** docs/specs/notes stored under `.code_assist/` (not git-tracked).
+`orchestrator_docs` is a separate channel for **orchestrator-generated** specs/notes stored under `.code_assist/` (not git-tracked).
 
 This avoids mixing “repo truth” with “AI-produced internal notes” while still letting the system use self-produced knowledge in future context packs/plans.
 

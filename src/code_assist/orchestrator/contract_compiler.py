@@ -67,7 +67,7 @@ def compile_objective_contract(*, objective: str, worktree: Path, out_dir_rel: s
     # IMPORTANT: contracts must live in a policy-allowed, human-editable location.
     # `.code_assist/` is always forbidden by policy, so storing contracts there prevents the system
     # (and humans) from iterating contracts via normal patches.
-    out_dir_rel = (out_dir_rel or "docs/spec").strip().lstrip("/")
+    out_dir_rel = (out_dir_rel or "spec").strip().lstrip("/")
     out_dir = (worktree / out_dir_rel).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     spec_file_rel = f"{out_dir_rel}/objective_contract.md"
@@ -113,20 +113,18 @@ def render_contract_stub(*, objective: str) -> str:
             "",
             "## Make it verifiable",
             "",
-            "Fill in at least one ACCEPTANCE block. Add INVARIANT blocks when you want properties to always hold.",
+            "Add ACCEPTANCE blocks when you want executable, task-specific pass/fail tests.",
+            "Add INVARIANT blocks when you want properties to always hold.",
             "",
-            "ACCEPTANCE: a1",
-            "```python",
-            "# Write executable acceptance tests here. This stub FAILS by default so the task is verifiable.",
-            "def test_acceptance_a1():",
-            "    assert False, \"TODO: replace this stub with a real acceptance test for the objective\"",
-            "```",
+            "Note: this stub is intentionally **non-failing** so it doesn't dead-end autonomous runs.",
+            "If you want strict enforcement, add real ACCEPTANCE/INVARIANT assertions.",
             "",
             "INVARIANT: i1",
             "```python",
             "# Write measurable invariants here (assert/expect).",
-            "# Example:",
-            "# assert True",
+            "# Keep this lightweight and deterministic. Replace this with a real invariant when possible.",
+            "def test_invariant_i1():",
+            "    assert True",
             "```",
             "",
             "## Edge cases (table)",

@@ -23,7 +23,7 @@ def _init_repo_with_docs(repo: Path) -> None:
     _run(["git", "config", "user.name", "Test User"], repo)
 
     _write(repo / "README.md", "# Demo\n")
-    _write(repo / "docs" / "spec" / "math.md", "ACCEPTANCE: add\n- add(2,3)=5\n")
+    _write(repo / "spec" / "math.md", "ACCEPTANCE: add\n- add(2,3)=5\n")
     _write(repo / "docs" / "adr" / "0001.md", "DECISION: no redis\nRATIONALE: keep deps minimal\n")
     _write(repo / "requirements.txt", "pytest==8.0.0\n")
 
@@ -48,7 +48,7 @@ def test_domain_knowledge_docs_and_dependency_manifests_in_context_pack(tmp_path
             {
                 "domain_knowledge": {
                     "enabled": True,
-                    "always_include_globs": ["docs/spec/**/*.md"],
+                    "always_include_globs": ["spec/**/*.md"],
                     "include_globs": ["docs/**/*.md", "spec/**/*.md"],
                     "include_dependency_manifests": True,
                     "top_k_snippets": 5,
@@ -74,7 +74,7 @@ def test_domain_knowledge_docs_and_dependency_manifests_in_context_pack(tmp_path
 
     pinned = dk.get("pinned_docs")
     assert isinstance(pinned, list)
-    assert any(isinstance(x, dict) and x.get("path") == "docs/spec/math.md" for x in pinned)
+    assert any(isinstance(x, dict) and x.get("path") == "spec/math.md" for x in pinned)
 
     manifests = dk.get("dependency_manifests")
     assert isinstance(manifests, list)

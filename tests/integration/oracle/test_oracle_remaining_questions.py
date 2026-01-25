@@ -48,7 +48,7 @@ def test_properties_gate_compiles_invariant_blocks_and_runs_pytest(tmp_path: Pat
     repo = tmp_path / "repo"
     repo.mkdir()
     _write(
-        repo / "docs" / "spec" / "inv.md",
+        repo / "spec" / "inv.md",
         "\n".join(
             [
                 "INVARIANT: inv_ok",
@@ -69,7 +69,7 @@ def test_properties_gate_compiles_invariant_blocks_and_runs_pytest(tmp_path: Pat
             GateSpec(
                 name="properties",
                 type="properties",
-                properties=PropertiesGateSpec(spec_dirs=["docs/spec"], out_dir=".code_assist/oracle/properties/generated"),
+                properties=PropertiesGateSpec(spec_dirs=["spec"], out_dir=".code_assist/oracle/properties/generated"),
             )
         ],
     )
@@ -84,7 +84,7 @@ def test_properties_gate_failure_writes_pin_instructions(tmp_path: Path) -> None
     repo = tmp_path / "repo"
     repo.mkdir()
     _write(
-        repo / "docs" / "spec" / "inv.md",
+        repo / "spec" / "inv.md",
         "\n".join(
             [
                 "INVARIANT: inv_fail",
@@ -105,7 +105,7 @@ def test_properties_gate_failure_writes_pin_instructions(tmp_path: Path) -> None
             GateSpec(
                 name="properties",
                 type="properties",
-                properties=PropertiesGateSpec(spec_dirs=["docs/spec"], out_dir=".code_assist/oracle/properties/generated"),
+                properties=PropertiesGateSpec(spec_dirs=["spec"], out_dir=".code_assist/oracle/properties/generated"),
             )
         ],
     )

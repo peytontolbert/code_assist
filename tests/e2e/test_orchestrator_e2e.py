@@ -118,10 +118,66 @@ def test_orchestrator_repairs_then_promotes(tmp_path: Path) -> None:
         ),
     )
 
+    # Default behavior: PASS should NOT auto-merge into main (PR-only / approval required).
     verdict = orch.run_task(task_id=task.task_id, target_branch="main", max_repairs=5)
     assert verdict.status == "PASS"
 
-    # Verify that main branch now passes gates.
+    # main branch should still be buggy until a human explicitly approves a merge.
+    _run(["git", "checkout", "main"], repo)
+    proc = subprocess.run(["python", "-m", "pytest", "-q"], cwd=str(repo), capture_output=True, text=True)
+    assert proc.returncode != 0
+
+    # Attempting to auto-merge without approval must be blocked.
+    # Use a fresh task (new branch from buggy main) so the executor reaches the promotion path.
+    import pytest
+
+    task2 = orch.create_task(objective="Fix failing demo tests (merge attempt)", task_type="bugfix")
+    inbox2 = repo / ".code_assist" / "inbox" / task2.task_id
+    inbox2.mkdir(parents=True, exist_ok=True)
+    _write(inbox2 / "patch-0001.diff", _patch_noop())
+    _write(
+        inbox2 / "proposal-0001.json",
+        json.dumps(
+            {
+                "task_id": task2.task_id,
+                "summary": "No-op change (should not fix)",
+                "patch_path": "patch-0001.diff",
+                "files_changed": ["demo/math.py"],
+                "risk_level": "low",
+                "how_to_test": ["python -m pytest -q"],
+                "assumptions": [],
+                "notes": [],
+            },
+            indent=2,
+        ),
+    )
+    _write(inbox2 / "patch-0002.diff", _patch_fix())
+    _write(
+        inbox2 / "proposal-0002.json",
+        json.dumps(
+            {
+                "task_id": task2.task_id,
+                "summary": "Fix add() implementation",
+                "patch_path": "patch-0002.diff",
+                "files_changed": ["demo/math.py"],
+                "risk_level": "low",
+                "how_to_test": ["python -m pytest -q"],
+                "assumptions": [],
+                "notes": [],
+            },
+            indent=2,
+        ),
+    )
+
+    with pytest.raises(Exception):
+        orch.run_task(task_id=task2.task_id, target_branch="main", max_repairs=5, promote_mode="merge")
+
+    # Approve merge and retry: should merge and make main pass.
+    approval_path = repo / ".code_assist" / "approvals" / f"{task2.task_id}.json"
+    approval_path.parent.mkdir(parents=True, exist_ok=True)
+    approval_path.write_text('{"approved": true}\n', encoding="utf-8")
+    verdict2 = orch.run_task(task_id=task2.task_id, target_branch="main", max_repairs=5, promote_mode="merge")
+    assert verdict2.status == "PASS"
     _run(["git", "checkout", "main"], repo)
     subprocess.run(["python", "-m", "pytest", "-q"], cwd=str(repo), check=True)
 

@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from code_assist.orchestrator.models import Proposal
+from code_assist.orchestrator.patch_similarity import is_semantically_duplicate
+from code_assist.orchestrator.patch_utils import read_and_normalize_patch
 
 
 class ProposalInbox:
@@ -94,6 +96,7 @@ class ProposalInbox:
         prefix: str = "proposal-",
         start_idx: int = 0,
         limit: int = 80,
+        deduplicate_semantic: bool = False,
     ) -> tuple[list[Tuple[str, Proposal, Optional[Path]]], int, int]:
         """
         List a bounded window of proposals, but in a *rotating* order so large inboxes
@@ -105,6 +108,7 @@ class ProposalInbox:
         - Ordering remains deterministic given (task_id, start_idx, inbox contents).
         - start_idx is an index into the *full* sorted path list (including consumed).
         - The caller is expected to persist next_start_idx to advance the window on the next call.
+        - Priority 2.4: If deduplicate_semantic=True, filters out semantically duplicate proposals.
         """
         tdir = self.task_inbox(task_id)
         if not tdir.exists():
@@ -121,6 +125,8 @@ class ProposalInbox:
         out: list[Tuple[str, Proposal, Optional[Path]]] = []
         scanned = 0
         i = start
+        seen_patches: dict[str, str] = {}  # For semantic deduplication: patch_hash -> proposal_key
+        
         # Cycle through at most 'total' items to fill the window.
         while scanned < total and len(out) < lim:
             p = paths[i]
@@ -141,7 +147,32 @@ class ProposalInbox:
                                 patch_path = cand
                         except Exception:
                             patch_path = None
-                    out.append((proposal_key, proposal, patch_path))
+                    
+                    # Priority 2.4: Semantic deduplication
+                    if deduplicate_semantic and patch_path:
+                        try:
+                            patch_text = read_and_normalize_patch(str(patch_path))
+                            # Check against already-seen patches
+                            is_duplicate = False
+                            for seen_key, seen_patch in seen_patches.items():
+                                if is_semantically_duplicate(
+                                    proposal1=proposal,
+                                    proposal2=None,  # We only need patch text
+                                    patch_text1=patch_text,
+                                    patch_text2=seen_patch,
+                                    similarity_threshold=0.95,
+                                ):
+                                    is_duplicate = True
+                                    break
+                            
+                            if not is_duplicate:
+                                seen_patches[proposal_key] = patch_text
+                                out.append((proposal_key, proposal, patch_path))
+                        except Exception:
+                            # If deduplication fails, include the proposal anyway
+                            out.append((proposal_key, proposal, patch_path))
+                    else:
+                        out.append((proposal_key, proposal, patch_path))
             scanned += 1
             i = (i + 1) % total
 

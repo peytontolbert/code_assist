@@ -144,6 +144,74 @@ def task_create(
     out: dict[str, object] = {"task": task.model_dump(mode="json")}
     if run:
         if wait:
+            # If hf_local/hf_local_planner is requested, ensure we use the right Python env
+            requested_agent = (agent or "").strip()
+            requested_planner = (planner or "").strip()
+            # If auto_plan is enabled and no planner specified, check config to see if it would default to hf_local_planner
+            might_use_hf_planner = False
+            if bool(auto_plan) and not requested_planner:
+                # Quick check: if OpenAI is disabled, auto_plan will default to hf_local_planner
+                try:
+                    from code_assist.orchestrator.config import load_config
+                    cfg, _ = load_config(repo)
+                    if not cfg.openai.enabled:
+                        might_use_hf_planner = True
+                except Exception:
+                    pass  # If we can't check config, be conservative and assume it might
+            
+            if requested_agent == "hf_local" or requested_planner == "hf_local_planner" or might_use_hf_planner:
+                runner_py = _pick_background_python(agent=requested_agent, planner=requested_planner or ("hf_local_planner" if might_use_hf_planner else ""))
+                if runner_py != sys.executable:
+                    # Need to re-execute in the correct Python environment
+                    cmd = [
+                        runner_py,
+                        "-m",
+                        "code_assist.cli",
+                        "task-run-dag",
+                        "--repo",
+                        str(repo),
+                        "--task-id",
+                        task.task_id,
+                        "--verify-profile",
+                        "default",
+                        "--target-branch",
+                        "main",
+                        "--max-repairs",
+                        "5",
+                        "--auto-plan" if bool(auto_plan) else "--no-auto-plan",
+                        "--act-on-pass" if bool(act_on_pass) else "",
+                        "--promote-mode",
+                        str(promote_mode or "pr"),
+                    ]
+                    if agent:
+                        cmd.extend(["--agent", agent])
+                    if planner:
+                        cmd.extend(["--planner", planner])
+                    cmd = [c for c in cmd if c]
+                    result = subprocess.run(cmd, cwd=str(repo), env=os.environ.copy())
+                    verdict = orch.log.get_task(task.task_id)
+                    if verdict is None:
+                        raise typer.Exit(code=1)
+                    # Parse verdict from task status
+                    verdict_path = orch.paths.artifacts_dir / task.task_id / "verdict.json"
+                    if verdict_path.exists():
+                        import json
+                        verdict_data = json.loads(verdict_path.read_text(encoding="utf-8"))
+                        from code_assist.orchestrator.models import Verdict
+                        verdict = Verdict.model_validate(verdict_data)
+                    else:
+                        from code_assist.orchestrator.models import Verdict
+                        verdict = Verdict(task_id=task.task_id, status="FAIL" if result.returncode != 0 else "PASS")
+                    out["verdict"] = verdict.model_dump(mode="json")
+                    try:
+                        t2 = orch.log.get_task(task.task_id)
+                        if t2 is not None:
+                            out["task"] = t2.model_dump(mode="json")
+                    except Exception:
+                        pass
+                    _echo_json(out)
+                    raise typer.Exit(code=0 if verdict.status == "PASS" else 1)
+            
             verdict = orch.run_task_dag(
                 task_id=task.task_id,
                 verify_profile="default",
@@ -166,10 +234,6 @@ def task_create(
                 pass
         else:
             # Spawn a detached run so the console isn't "stuck" on long local HF inference.
-            import subprocess
-            import sys
-            import os
-
             # Write logs into the task artifacts dir so UI/ops can inspect.
             log_dir = (orch.paths.artifacts_dir / task.task_id).resolve()
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -734,6 +798,45 @@ def task_run(
     export_artifacts_dir: Optional[Path] = typer.Option(None, help="Optional directory to export task artifacts (CI-friendly)"),
     promote_mode: str = typer.Option("pr", help="Promotion mode: merge|pr (default: pr; merge requires explicit approval)"),
 ) -> None:
+    # If hf_local is requested, ensure we use the right Python env (e.g., conda "ai")
+    requested_agent = (agent or "").strip()
+    if requested_agent == "hf_local":
+        runner_py = _pick_background_python(agent=requested_agent, planner="")
+        if runner_py != sys.executable:
+            # Need to re-execute in the correct Python environment
+            import subprocess
+            import os
+            cmd = [
+                runner_py,
+                "-m",
+                "code_assist.cli",
+                "task-run",
+                "--repo",
+                str(repo),
+                "--task-id",
+                task_id,
+                "--verify-profile",
+                verify_profile,
+                "--target-branch",
+                target_branch,
+                "--max-repairs",
+                str(max_repairs),
+                "--act-on-pass" if bool(act_on_pass) else "",
+                "--promote-mode",
+                str(promote_mode or "pr"),
+            ]
+            if legacy_single_step:
+                cmd.append("--legacy-single-step")
+            if agent:
+                cmd.extend(["--agent", agent])
+            for item in agent_param or []:
+                cmd.extend(["--agent-param", item])
+            if export_artifacts_dir:
+                cmd.extend(["--export-artifacts-dir", str(export_artifacts_dir)])
+            cmd = [c for c in cmd if c]
+            result = subprocess.run(cmd, cwd=str(repo), env=os.environ.copy())
+            sys.exit(result.returncode)
+    
     orch = Orchestrator.for_repo(repo)
     params: dict[str, str] = {}
     for item in agent_param or []:
@@ -919,6 +1022,63 @@ def task_run_dag(
     export_artifacts_dir: Optional[Path] = typer.Option(None, help="Optional directory to export task artifacts (CI-friendly)"),
     promote_mode: str = typer.Option("pr", help="Promotion mode: merge|pr (default: pr; merge requires explicit approval)"),
 ) -> None:
+    # If hf_local/hf_local_planner is requested, ensure we use the right Python env (e.g., conda "ai")
+    # This ensures torch/transformers work even if the current Python doesn't have them.
+    # Also check if auto_plan might use hf_local_planner by default (when OpenAI is disabled)
+    requested_agent = (agent or "").strip()
+    requested_planner = (planner or "").strip()
+    # If auto_plan is enabled and no planner specified, check config to see if it would default to hf_local_planner
+    might_use_hf_planner = False
+    if bool(auto_plan) and not requested_planner:
+        # Quick check: if OpenAI is disabled, auto_plan will default to hf_local_planner
+        try:
+            from code_assist.orchestrator.config import load_config
+            cfg, _ = load_config(repo)
+            if not cfg.openai.enabled:
+                might_use_hf_planner = True
+        except Exception:
+            pass  # If we can't check config, be conservative and assume it might
+    
+    if requested_agent == "hf_local" or requested_planner == "hf_local_planner" or might_use_hf_planner:
+        runner_py = _pick_background_python(agent=requested_agent, planner=requested_planner or ("hf_local_planner" if might_use_hf_planner else ""))
+        if runner_py != sys.executable:
+            # Need to re-execute in the correct Python environment
+            import subprocess
+            import os
+            cmd = [
+                runner_py,
+                "-m",
+                "code_assist.cli",
+                "task-run-dag",
+                "--repo",
+                str(repo),
+                "--task-id",
+                task_id,
+                "--verify-profile",
+                verify_profile,
+                "--target-branch",
+                target_branch,
+                "--max-repairs",
+                str(max_repairs),
+                "--auto-plan" if bool(auto_plan) else "--no-auto-plan",
+                "--act-on-pass" if bool(act_on_pass) else "",
+                "--promote-mode",
+                str(promote_mode or "pr"),
+            ]
+            if agent:
+                cmd.extend(["--agent", agent])
+            if planner:
+                cmd.extend(["--planner", planner])
+            for item in agent_param or []:
+                cmd.extend(["--agent-param", item])
+            for item in planner_param or []:
+                cmd.extend(["--planner-param", item])
+            if export_artifacts_dir:
+                cmd.extend(["--export-artifacts-dir", str(export_artifacts_dir)])
+            cmd = [c for c in cmd if c]
+            result = subprocess.run(cmd, cwd=str(repo), env=os.environ.copy())
+            sys.exit(result.returncode)
+    
     orch = Orchestrator.for_repo(repo)
     params: dict[str, str] = {}
     for item in agent_param or []:
@@ -1455,6 +1615,27 @@ def worker_run_next(
         _echo_json({"ran": False, "reason": "queue_empty"})
         raise typer.Exit(code=0)
     wrepo = Path(item.repo)
+    
+    # Check if we need hf_local/hf_local_planner and verify Python environment
+    requested_agent = (getattr(item, "agent") or "").strip()
+    requested_planner = (getattr(item, "planner") or "").strip()
+    might_use_hf_planner = bool(getattr(item, "auto_plan", True)) and not requested_planner
+    if requested_agent == "hf_local" or requested_planner == "hf_local_planner" or might_use_hf_planner:
+        runner_py = _pick_background_python(agent=requested_agent, planner=requested_planner or ("hf_local_planner" if might_use_hf_planner else ""))
+        if runner_py != sys.executable:
+            # Log a warning but continue - worker processes are already running so we can't re-execute
+            orch.log.append(
+                Event(
+                    task_id=item.task_id,
+                    type="WORKER_ENV_WARNING",
+                    payload={
+                        "message": f"Worker running in {sys.executable} but hf_local/hf_local_planner may need {runner_py}. Consider setting CODE_ASSIST_RUNNER_PYTHON={runner_py}",
+                        "current_python": sys.executable,
+                        "recommended_python": runner_py,
+                    },
+                )
+            )
+    
     orch2 = Orchestrator.for_repo(wrepo, agent=item.agent)
     orch2.init_repo_state()
     if item.type == "task-run-dag":

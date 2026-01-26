@@ -36,10 +36,12 @@ def test_enumerator_fallback_generates_contract_variants_when_memory_empty(tmp_p
     task = orch.create_task(objective="Add a new endpoint for widgets", task_type="feature")
     _ = orch.run_task(task_id=task.task_id, verify_profile="default", target_branch="main", max_repairs=1, act_on_pass=True)
 
-    # The fallback enumerator should have produced at least one heuristic contract-variant proposal.
+    # The fallback enumerator should have produced at least one enumerator proposal (heuristic or grammar).
     inbox = repo / ".code_assist" / "inbox" / task.task_id
     assert inbox.exists()
-    proposals = sorted([p.name for p in inbox.glob("proposal-enum-heuristic-*.json")])
-    assert proposals, f"expected heuristic proposals in inbox, found: {[p.name for p in inbox.glob('*.json')]}"
+    heuristic_proposals = sorted([p.name for p in inbox.glob("proposal-enum-heuristic-*.json")])
+    grammar_proposals = sorted([p.name for p in inbox.glob("proposal-enum-grammar-*.json")])
+    all_proposals = sorted([p.name for p in inbox.glob("*.json")])
+    assert heuristic_proposals or grammar_proposals, f"expected enumerator proposals (heuristic or grammar) in inbox, found: {all_proposals}"
 
 

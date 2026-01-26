@@ -74,7 +74,7 @@ class HFLocalPlannerAgent(PlanAgent):
             "- Produce a small DAG with explicit dependencies.\n"
             "- Each node MUST include: node_id, title, objective, depends_on, verify_profile, budget, acceptance_criteria.\n"
             "- budget MUST include: max_repairs, candidates_per_attempt, agent, agent_params.\n"
-            "- For bugfix/feature tasks: include allowed_prefixes per node to constrain edits.\n"
+            "- NOTE: allowed_prefixes (if needed) will be derived by the Contract Compiler from node objectives/contracts.\n"
             "- Objectives must be concrete and scoped; avoid vague placeholders.\n"
             "- depends_on MUST ONLY reference node_id values that exist in this plan.\n"
             "- NEVER use literal placeholders like \"string\", \"node_id\", or \"...\" in the actual plan.\n"
@@ -90,7 +90,6 @@ class HFLocalPlannerAgent(PlanAgent):
             '      "objective": "Review signals and locate relevant code/docs",\n'
             '      "depends_on": [],\n'
             '      "verify_profile": "no_gates",\n'
-            '      "allowed_prefixes": [],\n'
             '      "budget": {\n'
             '        "max_repairs": 0,\n'
             '        "candidates_per_attempt": 1,\n'
@@ -105,7 +104,6 @@ class HFLocalPlannerAgent(PlanAgent):
             '      "objective": "Make the requested changes",\n'
             '      "depends_on": ["retrieve"],\n'
             '      "verify_profile": "default",\n'
-            '      "allowed_prefixes": ["docs/", "README.md"],\n'
             '      "budget": {\n'
             '        "max_repairs": 3,\n'
             '        "candidates_per_attempt": 1,\n'
@@ -120,7 +118,6 @@ class HFLocalPlannerAgent(PlanAgent):
             '      "objective": "Re-run verification and ensure clean state for promotion",\n'
             '      "depends_on": ["implement"],\n'
             '      "verify_profile": "default",\n'
-            '      "allowed_prefixes": [],\n'
             '      "budget": {\n'
             '        "max_repairs": 0,\n'
             '        "candidates_per_attempt": 1,\n'

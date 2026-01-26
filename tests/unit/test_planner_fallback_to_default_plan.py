@@ -66,3 +66,64 @@ def test_plan_task_falls_back_to_default_plan_when_planner_fails_plan_lint(git_r
     assert orch.log.get_task(task.task_id).status != "WAITING_HUMAN"
 
 
+def test_plan_task_overrides_node_verify_profile_default_sentinel(git_repo: Path) -> None:
+    """
+    Regression: planners frequently output verify_profile=\"default\" by copying schema examples.
+    Orchestrator must treat that as a sentinel and replace it with the resolved profile.
+    """
+    repo = git_repo
+    orch = Orchestrator.for_repo(repo)
+    orch.init_repo_state()
+
+    task = orch.create_task(objective="ensure docs are updated", task_type="chore")
+
+    class _PlannerDefaultProfile(PlanAgent):
+        name = "test_planner_default_profile"
+
+        def propose_plan(
+            self,
+            *,
+            task_id: str,
+            repo_root: Path,
+            objective: str,
+            task_type: str,
+            verify_profile: str,
+            max_repairs: int,
+            planning_context_pack_path: Path | None = None,
+        ) -> GeneratedPlan:
+            plan = TaskPlan(
+                task_id=task_id,
+                nodes=[
+                    PlanNode(
+                        node_id="retrieve",
+                        title="r",
+                        objective="r",
+                        depends_on=[],
+                        verify_profile="no_gates",
+                        acceptance_criteria=["r"],
+                        budget={"max_repairs": 0, "candidates_per_attempt": 1, "agent": None, "agent_params": {}},
+                    ),
+                    PlanNode(
+                        node_id="implement",
+                        title="i",
+                        objective="i",
+                        depends_on=["retrieve"],
+                        verify_profile="default",
+                        acceptance_criteria=["i"],
+                        budget={"max_repairs": 1, "candidates_per_attempt": 1, "agent": None, "agent_params": {}},
+                    ),
+                ],
+            )
+            return GeneratedPlan(plan=plan)
+
+    orch.planner_registry.register("test_planner_default_profile", lambda _params: _PlannerDefaultProfile(), source="test")
+    plan = orch.plan_task(
+        task_id=task.task_id,
+        planner="test_planner_default_profile",
+        verify_profile="docs_strict",
+        max_repairs=1,
+        overwrite=True,
+    )
+    assert plan.node_map()["implement"].verify_profile == "docs_strict"
+
+

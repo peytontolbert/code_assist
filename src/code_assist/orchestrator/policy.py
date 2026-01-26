@@ -79,8 +79,10 @@ class PolicyConfig(BaseModel):
     # Semantic lint checks (best-effort heuristics).
     prod_prefixes: list[str] = Field(default_factory=lambda: ["src/", "app/", "lib/"])
     test_prefixes: list[str] = Field(default_factory=lambda: ["tests/", "test/"])
-    # Spec locations used by guardrails (updated to match current docs layout).
-    spec_prefixes: list[str] = Field(default_factory=lambda: ["docs/architecture/spec/", "spec/", "spec/"])
+    # Spec locations used by guardrails.
+    # Note: `spec/` = orchestrator/task metadata (contracts, objective contracts), NOT repository docs.
+    # Repository docs are in `docs/`, orchestrator specs are in `spec/`.
+    spec_prefixes: list[str] = Field(default_factory=lambda: ["spec/"])
     require_tests_for_prod_changes: bool = True
     require_spec_for_public_api_changes: bool = True
     require_tests_for_error_handling_changes: bool = True
@@ -547,7 +549,7 @@ class PolicyEngine:
             raise PolicyError("Prod logic changes require a test change (touch tests/)")
 
         if eff.require_spec_for_public_api_changes and public_api_changed and not spec_touched:
-            raise PolicyError("Public API changes require a spec update (touch spec/ or spec/)")
+            raise PolicyError("Public API changes require a spec update (touch spec/ - orchestrator metadata, not repository docs/)")
 
     def touched_paths(self, patch_text: str) -> list[str]:
         """

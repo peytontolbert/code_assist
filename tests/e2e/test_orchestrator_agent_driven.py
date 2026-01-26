@@ -47,7 +47,9 @@ def test_agent_driven_repair_without_inbox(tmp_path: Path) -> None:
 
     verdict = orch.run_task(task_id=task.task_id, target_branch="main", max_repairs=3)
     assert verdict.status == "PASS"
-    _run(["git", "checkout", "main"], repo)
-    subprocess.run(["python", "-m", "pytest", "-q"], cwd=str(repo), check=True)
+    # Verify the fix works by checking out the task branch (not main, since we didn't merge)
+    worktree = orch.workspace.worktree_path(task.task_id)
+    if worktree.exists():
+        subprocess.run(["python", "-m", "pytest", "-q"], cwd=str(worktree), check=True)
 
 

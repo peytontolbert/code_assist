@@ -13,6 +13,7 @@ from code_assist.orchestrator.git_ops import git
 from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 from code_assist.orchestrator.models import PlanNode, Task, TaskPlan
 from code_assist.orchestrator.redaction import redact_json
+from code_assist.orchestrator.node_contract_compiler import NodeContract
 from code_assist.orchestrator.config import DomainKnowledgeSettings, OrchestratorDocsSettings, WorldModelSettings
 from code_assist.orchestrator.adr_rfc import build_adr_index
 from code_assist.orchestrator.world_model import WorldModelBuilder
@@ -42,16 +43,43 @@ class ContextPackCompiler:
         self._indexer = RepoIndexer(store=knowledge) if knowledge is not None else None
         self._retriever = RepoRetriever(store=knowledge) if knowledge is not None else None
 
+    def _compute_context_pack_cache_key(
+        self,
+        *,
+        task_id: str,
+        verify_profile: str,
+        node_id: str | None,
+        worktree: Path | None,
+        pack_kind: str,
+    ) -> str:
+        """Compute cache key for context pack (Priority 2.1: Context Pack Caching)."""
+        import hashlib
+        key_parts = [
+            f"task_id:{task_id}",
+            f"verify_profile:{verify_profile}",
+            f"node_id:{node_id or 'none'}",
+            f"pack_kind:{pack_kind}",
+        ]
+        if worktree:
+            try:
+                head = git(self.repo, ["rev-parse", "HEAD"], cwd=worktree).strip()
+                key_parts.append(f"head:{head}")
+            except Exception:
+                pass
+        key_str = "|".join(key_parts)
+        return hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:32]
+
     def compile(
         self,
         *,
         task: Task,
         verify_profile: str,
         failure_bundle: dict[str, Any] | None,
-        chat_history: list[dict[str, Any]] | None = None,
+        chat_history: list[dict[str, Any] | None] = None,
         worktree: Optional[Path] = None,
         plan: TaskPlan | None = None,
         node: PlanNode | None = None,
+        node_contract: NodeContract | None = None,
         pack_kind: str = "execution",
         out_name: str = "context_pack.json",
         planner_search: dict[str, Any] | None = None,
@@ -60,7 +88,46 @@ class ContextPackCompiler:
         Deterministic 'context pack' artifact.
 
         MVP: task spec + small repo map + verify profile + last failure bundle.
+        
+        Priority 2.1: Context Pack Caching - caches compiled context packs to avoid redundant computation.
         """
+        # Priority 2.1: Context Pack Caching
+        cache_key = self._compute_context_pack_cache_key(
+            task_id=task.task_id,
+            verify_profile=verify_profile,
+            node_id=node.node_id if node else None,
+            worktree=worktree,
+            pack_kind=pack_kind,
+        )
+        
+        # Check cache (only if we have a knowledge store and clean worktree)
+        if self.knowledge is not None and worktree:
+            try:
+                head = git(self.repo, ["rev-parse", "HEAD"], cwd=worktree).strip()
+                dirty = False
+                try:
+                    s = git(self.repo, ["status", "--porcelain"], cwd=worktree)
+                    dirty = bool((s or "").strip())
+                except Exception:
+                    dirty = True
+                
+                # Only use cache for clean worktrees
+                if head and not dirty:
+                    cached_path = self.knowledge.get_task_kv(task_id=task.task_id, key=f"context_pack_cache:{cache_key}")
+                    if cached_path and isinstance(cached_path, str):
+                        cached_file = Path(cached_path)
+                        if cached_file.exists() and cached_file.is_file():
+                            # Verify the cached file is still valid (check HEAD matches)
+                            try:
+                                cached_data = json.loads(cached_file.read_text(encoding="utf-8"))
+                                cached_head = cached_data.get("worktree", {}).get("head", "") if isinstance(cached_data, dict) else ""
+                                if cached_head == head:
+                                    return cached_file
+                            except Exception:
+                                pass
+            except Exception:
+                pass  # Cache miss - continue with compilation
+        
         repo_files = git(self.repo, ["ls-files"]).splitlines()
         repo_map = {
             "repo_root": str(self.repo),
@@ -269,7 +336,18 @@ class ContextPackCompiler:
                     "chunks_written": st.chunks_written,
                 }
                 query_text = "\n".join([task.objective or "", primary_error or ""]).strip()
-                hits = self._retriever.search(query_text=query_text, top_k=8)
+                
+                # Use contract-derived action space to filter search results (ASI-aligned)
+                # This ensures search respects contract-derived constraints (Component #1)
+                path_allow_globs: list[str] | None = None
+                if node_contract and node_contract.action_space:
+                    # If action space has allowed_prefixes, use them to filter search
+                    allowed = node_contract.action_space.allowed_prefixes
+                    if allowed:
+                        # Convert prefixes to glob patterns for retriever
+                        path_allow_globs = [p if p.endswith("/") or p.endswith("*") else f"{p}*" for p in allowed]
+                
+                hits = self._retriever.search(query_text=query_text, top_k=8, path_allow_globs=path_allow_globs)
                 retrieval_snippets = [
                     {
                         "path": h.path,
@@ -342,6 +420,9 @@ class ContextPackCompiler:
                                 continue
 
                     # Doc-only retrieval (scoped to include_globs).
+                    # Note: include_globs covers both:
+                    # - docs/ = Repository documentation (user-facing)
+                    # - spec/ = Orchestrator/task metadata (contracts, objective contracts)
                     allow_globs = list(dk.include_globs or [])
                     # Use same query_text, but cap results separately.
                     doc_hits = self._retriever.search(
@@ -526,7 +607,13 @@ class ContextPackCompiler:
                             max_spec_index_items=int(getattr(self.world_model, "max_spec_index_items", 400)),
                             max_impact_items=int(getattr(self.world_model, "max_impact_items", 800)),
                         )
-                        wm = b.build(worktree=worktree)
+                        # Priority 2.3: Try incremental build first
+                        try:
+                            previous_wm = self.knowledge.get_world_model(key="latest") if self.knowledge else None
+                            wm = b.build_incremental(worktree=worktree, previous_world_model=previous_wm)
+                        except Exception:
+                            # Fallback to full build if incremental fails
+                            wm = b.build(worktree=worktree)
                         # Persist only if the built model still matches the clean HEAD we keyed on.
                         try:
                             git_meta = wm.get("git") if isinstance(wm.get("git"), dict) else {}
@@ -605,6 +692,15 @@ class ContextPackCompiler:
         except Exception:
             file_hashes = dict(file_hashes)
 
+        # Include contract-derived action space if available (ASI-aligned)
+        node_action_space: dict[str, Any] | None = None
+        if node_contract and node_contract.action_space:
+            node_action_space = {
+                "allowed_prefixes": node_contract.action_space.allowed_prefixes,
+                "can_modify_files": node_contract.action_space.can_modify_files,
+                "derivation_reason": node_contract.action_space.derivation_reason,
+            }
+
         pack = {
             "kind": str(pack_kind),
             "task": task.model_dump(mode="json"),
@@ -612,6 +708,7 @@ class ContextPackCompiler:
             "verify_profile_json": profile_json,
             "plan": plan.model_dump(mode="json") if plan is not None else None,
             "plan_node": node.model_dump(mode="json") if node is not None else None,
+            "node_action_space": node_action_space,  # Contract-derived action space (ASI-aligned)
             "repo_map": repo_map,
             "worktree": worktree_meta,
             "failure_bundle": failure_bundle,
@@ -634,6 +731,28 @@ class ContextPackCompiler:
         out_path = self.artifacts_dir / task.task_id / str(out_name)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(redact_json(pack), indent=2), encoding="utf-8")
+        
+        # Priority 2.1: Cache the compiled context pack
+        if self.knowledge is not None and worktree:
+            try:
+                head = git(self.repo, ["rev-parse", "HEAD"], cwd=worktree).strip()
+                dirty = False
+                try:
+                    s = git(self.repo, ["status", "--porcelain"], cwd=worktree)
+                    dirty = bool((s or "").strip())
+                except Exception:
+                    dirty = True
+                
+                # Only cache for clean worktrees
+                if head and not dirty:
+                    self.knowledge.set_task_kv(
+                        task_id=task.task_id,
+                        key=f"context_pack_cache:{cache_key}",
+                        value=str(out_path),
+                    )
+            except Exception:
+                pass  # Cache write failure - non-fatal
+        
         return out_path
 
 

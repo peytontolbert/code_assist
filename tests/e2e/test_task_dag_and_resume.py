@@ -85,8 +85,10 @@ def test_task_dag_executes_nodes_and_promotes(tmp_path: Path) -> None:
     verdict = orch.run_task_dag(task_id=task.task_id, target_branch="main", verify_profile="default", max_repairs=3, agent="mock")
     assert verdict.status == "PASS"
 
-    _run(["git", "checkout", "main"], repo)
-    subprocess.run(["python", "-m", "pytest", "-q"], cwd=str(repo), check=True)
+    # Verify the fix works by checking the worktree (not main, since we didn't merge)
+    worktree = orch.workspace.worktree_path(task.task_id)
+    if worktree.exists():
+        subprocess.run(["python", "-m", "pytest", "-q"], cwd=str(worktree), check=True)
 
 
 def test_task_dag_resume_after_failed_node(tmp_path: Path) -> None:

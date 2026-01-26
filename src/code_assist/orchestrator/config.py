@@ -47,14 +47,21 @@ class DomainKnowledgeSettings(BaseModel):
 
     Purpose: make the "oracle"/agent grounded in repo-local specs/ADRs/design docs and
     dependency manifests (without requiring network access).
+
+    Note: This includes BOTH:
+    - `docs/` = Repository documentation (user-facing docs like CLI.md, AGENTS.md)
+    - `spec/` = Orchestrator/task metadata (contracts, objective contracts, task-specific specs)
+    
+    These are kept separate: `spec/` is orchestrator sandbox metadata, `docs/` is actual repo docs.
     """
 
     enabled: bool = True
     # Globs are matched against git-tracked relative paths (POSIX).
+    # Includes both repository docs (docs/) and orchestrator specs (spec/).
     include_globs: list[str] = Field(
         default_factory=lambda: [
-            "docs/**/*.md",
-            "spec/**/*.md",
+            "docs/**/*.md",  # Repository documentation (user-facing)
+            "spec/**/*.md",  # Orchestrator/task metadata (contracts, objective contracts)
             "adr/**/*.md",
             "adrs/**/*.md",
             "design/**/*.md",
@@ -63,7 +70,8 @@ class DomainKnowledgeSettings(BaseModel):
         ]
     )
     # Small set of "pinned" docs included regardless of retrieval score.
-    always_include_globs: list[str] = Field(default_factory=lambda: ["spec/**/*.md", "spec/**/*.md", "README.md"])
+    # Prioritizes orchestrator specs (spec/) and README.
+    always_include_globs: list[str] = Field(default_factory=lambda: ["spec/**/*.md", "README.md"])
     tracked_only: bool = True
     include_dependency_manifests: bool = True
     # Hard caps to keep context packs (and thus prompts) bounded.
@@ -77,8 +85,12 @@ class OrchestratorDocsSettings(BaseModel):
     """
     Orchestrator-generated (AI-produced) specs.
 
-    These live under `.code_assist/` (not git-tracked) and are intended to help the orchestrator/agents
-    stay grounded in *self-produced* knowledge without confusing it with repo-authored docs.
+    These live under `.code_assist/orchestrator_docs/` (not git-tracked) and are intended to help 
+    the orchestrator/agents stay grounded in *self-produced* knowledge without confusing it with:
+    - `docs/` = Repository documentation (user-facing, git-tracked)
+    - `spec/` = Task-specific orchestrator metadata (contracts, objective contracts)
+    
+    This is a third category: orchestrator-internal generated documentation.
     """
 
     enabled: bool = True

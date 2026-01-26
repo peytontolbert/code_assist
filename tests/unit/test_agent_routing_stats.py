@@ -53,7 +53,10 @@ def test_agent_stats_recorded_and_best_agent_selected(tmp_path: Path) -> None:
         _run(["git", "checkout", "main"], repo)
         _write(repo / "demo" / "math.py", "def add(a: int, b: int) -> int:\n    return a - b\n")
         _run(["git", "add", "-A"], repo)
-        _run(["git", "commit", "-m", "re-break"], repo)
+        # Only commit if there are changes
+        result = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(repo), capture_output=True)
+        if result.returncode != 0:
+            _run(["git", "commit", "-m", "re-break"], repo)
 
     best = orch.log.best_agent_for_task_type(task_type="bugfix", min_trials=3)
     assert best == "mock"

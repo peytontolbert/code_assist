@@ -215,6 +215,8 @@ class OracleRun(BaseModel):
 
 class DocsAsTestsGateSpec(BaseModel):
     # Where to look for markdown specs relative to repo root.
+    # Note: Typically "spec/" which contains orchestrator/task metadata (contracts, objective contracts).
+    # This is separate from "docs/" which contains repository documentation.
     spec_dirs: list[str] = Field(default_factory=lambda: ["spec"])
     # Tags to extract; blocks start at lines like "ACCEPTANCE: <id>".
     tags: list[Literal["ACCEPTANCE", "INVARIANT"]] = Field(default_factory=lambda: ["ACCEPTANCE", "INVARIANT"])

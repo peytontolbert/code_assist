@@ -81,7 +81,7 @@ class OpenAICompatPlannerAgent(PlanAgent):
             "- Produce a small DAG with explicit dependencies.\n"
             "- Each node MUST include: node_id, title, objective, depends_on, verify_profile, budget, acceptance_criteria.\n"
             "- budget MUST include: max_repairs, candidates_per_attempt, agent, agent_params.\n"
-            "- For bugfix/feature tasks: include allowed_prefixes per node to constrain edits.\n"
+            "- NOTE: allowed_prefixes (if needed) will be derived by the Contract Compiler from node objectives/contracts.\n"
             "- Objectives must be concrete and scoped; avoid vague placeholders.\n"
             "- Prefer verifiable oracle gates where applicable (spec_lint/docs_as_tests/properties/golden_traces/differential_traces/adr_compliance/regulatory_evidence).\n"
             "- Use verify_profile names as provided; default to the given verify_profile.\n"
@@ -97,7 +97,6 @@ class OpenAICompatPlannerAgent(PlanAgent):
             '      "objective": "string",\n'
             '      "depends_on": ["node_id", "..."],\n'
             '      "verify_profile": "default",\n'
-            '      "allowed_prefixes": ["src/", "tests/"],\n'
             '      "budget": {\n'
             '        "max_repairs": 5,\n'
             '        "candidates_per_attempt": 1,\n'
@@ -197,8 +196,8 @@ class OpenAICompatPlannerAgent(PlanAgent):
         tt = (task_type or "").strip().lower()
         if tt in {"bugfix", "feature"}:
             policy_hint = (
-                "- For bugfix/feature, set allowed_prefixes per node (e.g., src/, tests/, spec/).\n"
                 "- Keep nodes verifiable: acceptance_criteria must be measurable.\n"
+                "- Action space constraints (allowed_prefixes) will be derived by the Contract Compiler.\n"
             )
 
         feedback = (self.config.plan_feedback_json or "").strip()

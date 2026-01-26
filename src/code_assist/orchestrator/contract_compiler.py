@@ -4,6 +4,13 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from code_assist.orchestrator.oracle_synthesis import (
+    decompose_contract_into_subclaims,
+    enhance_contract_with_mined_invariants,
+    generate_invariant_block,
+    MinedInvariant,
+)
+
 
 @dataclass(frozen=True)
 class ObjectiveContract:
@@ -12,8 +19,9 @@ class ObjectiveContract:
 
     - If the task objective text contains tagged blocks (ACCEPTANCE:/INVARIANT:),
       we treat the objective itself as the source of truth for verifiable gates.
-    - We materialize the objective into a markdown spec file in the worktree,
+    - We materialize the objective into a markdown spec file in `spec/` (orchestrator metadata),
       then point oracle gates (docs_as_tests / properties / spec_lint) at it.
+    - Note: `spec/` = orchestrator/task metadata, separate from `docs/` = repository documentation.
 
     This is intentionally conservative: if there are no explicit tags in the objective,
     we do not invent a contract.
@@ -52,18 +60,29 @@ def infer_docs_as_tests_language(objective: str) -> str:
     return "python"
 
 
-def compile_objective_contract(*, objective: str, worktree: Path, out_dir_rel: str | None = None) -> ObjectiveContract | None:
+def compile_objective_contract(
+    *,
+    objective: str,
+    worktree: Path,
+    out_dir_rel: str | None = None,
+    touched_paths: list[str] | None = None,
+    enable_oracle_synthesis: bool = True,
+) -> ObjectiveContract | None:
     """
     Materialize a contract from an objective into the worktree.
-
-    Returns None if the objective contains no explicit ACCEPTANCE/INVARIANT tags.
+    
+    Implements ASI.md oracle synthesis (Tier 2/3):
+    - Decomposes objective into subclaims
+    - Mines invariants from touched code files
+    - Enhances contract with suggested invariants
+    
+    Returns None if the objective contains no explicit ACCEPTANCE/INVARIANT tags
+    and oracle synthesis is disabled or finds nothing.
     """
     obj = (objective or "").strip()
     if not obj:
         return None
-    if not objective_has_contract_tags(obj):
-        return None
-
+    
     # IMPORTANT: contracts must live in a policy-allowed, human-editable location.
     # `.code_assist/` is always forbidden by policy, so storing contracts there prevents the system
     # (and humans) from iterating contracts via normal patches.
@@ -72,14 +91,59 @@ def compile_objective_contract(*, objective: str, worktree: Path, out_dir_rel: s
     out_dir.mkdir(parents=True, exist_ok=True)
     spec_file_rel = f"{out_dir_rel}/objective_contract.md"
     spec_path = (worktree / spec_file_rel).resolve()
-
-    # Store the full objective verbatim; tagged blocks are parsed by downstream gates.
+    
+    # Check if contract already exists (write-once behavior for core content)
+    contract_text = obj
+    if spec_path.exists():
+        # Contract exists, read it but allow incremental enhancement with oracle synthesis
+        contract_text = spec_path.read_text(encoding="utf-8")
+        # Check if we should enhance existing contract with new invariants
+        should_enhance = enable_oracle_synthesis and touched_paths and "# Mined Invariants" not in contract_text
+    else:
+        should_enhance = enable_oracle_synthesis
+        contract_text = obj
+    
+    # Enhance with oracle synthesis if enabled (new contracts or existing contracts without mined invariants)
+    if should_enhance:
+        # Decompose objective into subclaims (ASI.md: contract decomposition)
+        subclaims = decompose_contract_into_subclaims(objective=obj, contract_text=contract_text if spec_path.exists() else None)
+        
+        # Mine invariants from touched code files (ASI.md: invariant mining)
+        mined_invariants: list[MinedInvariant] = []
+        if touched_paths:
+            mined_invariants = enhance_contract_with_mined_invariants(
+                contract_path=spec_path,
+                worktree=worktree,
+                touched_paths=touched_paths,
+            )
+        
+        # Enhance contract with mined invariants (only high-confidence ones)
+        if mined_invariants:
+            high_confidence = [inv for inv in mined_invariants if inv.confidence >= 0.5]
+            if high_confidence:
+                contract_text += "\n\n## Mined Invariants (Oracle Synthesis)\n\n"
+                contract_text += "# The following invariants were automatically mined from code analysis.\n"
+                contract_text += "# Review and refine them as needed.\n\n"
+                for inv in high_confidence[:5]:  # Limit to top 5
+                    contract_text += generate_invariant_block(invariant=inv) + "\n"
+        
+        # Add subclaims as comments (for future enhancement)
+        if subclaims:
+            contract_text += "\n## Contract Subclaims (Decomposed)\n\n"
+            for claim in subclaims:
+                contract_text += f"- **{claim.subclaim_id}**: {claim.description} (oracle: {claim.oracle_type}, confidence: {claim.confidence:.2f})\n"
+            contract_text += "\n"
+    
+    # Store the enhanced contract (write-once for core content, but allow oracle synthesis enhancements)
     # Ensure final newline for stable diffs/logging.
-    spec_path.write_text(obj.rstrip() + "\n", encoding="utf-8")
+    if not spec_path.exists() or should_enhance:
+        spec_path.write_text(contract_text.rstrip() + "\n", encoding="utf-8")
 
+    # Parse tags from the final contract text (may include oracle synthesis enhancements)
     has_acc = False
     has_inv = False
-    for ln in obj.splitlines():
+    final_contract_text = contract_text if spec_path.exists() and not should_enhance else contract_text
+    for ln in final_contract_text.splitlines():
         m = _TAG_RE.match(ln)
         if not m:
             continue
@@ -88,7 +152,20 @@ def compile_objective_contract(*, objective: str, worktree: Path, out_dir_rel: s
         elif m.group(1) == "INVARIANT":
             has_inv = True
 
-    lang = infer_docs_as_tests_language(obj)
+    # CRITICAL: Only return a contract object if there are actual ACCEPTANCE/INVARIANT blocks.
+    # If oracle synthesis only found subclaims but no verifiable blocks, return None to avoid
+    # injecting gates that will fail spec_lint.
+    if not has_acc and not has_inv:
+        # If we wrote a file with only subclaims (no blocks), remove it to avoid confusion.
+        # The draft contract path in _maybe_compile_objective_contract will create a proper stub.
+        if spec_path.exists() and not objective_has_contract_tags(obj):
+            try:
+                spec_path.unlink()
+            except Exception:
+                pass
+        return None
+
+    lang = infer_docs_as_tests_language(final_contract_text)
     return ObjectiveContract(
         spec_dir_rel=out_dir_rel,
         spec_file_rel=spec_file_rel,

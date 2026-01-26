@@ -245,6 +245,50 @@ class WorldModelBuilder:
     max_spec_index_items: int = 400
     max_impact_items: int = 800
 
+    def build_incremental(
+        self,
+        *,
+        worktree: Path,
+        previous_world_model: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """
+        Incrementally update world model (only changed files).
+        
+        Priority 2.3: Incremental World Model Updates from ARCHITECTURAL_IMPROVEMENTS.md.
+        """
+        if previous_world_model is None:
+            return self.build(worktree=worktree)
+        
+        # Compute changed files
+        try:
+            previous_head = previous_world_model.get("git", {}).get("head", "") if isinstance(previous_world_model.get("git"), dict) else ""
+            current_head = git(worktree, ["rev-parse", "HEAD"], cwd=worktree).strip()
+            
+            if previous_head == current_head:
+                # No changes - return cached model
+                return previous_world_model
+            
+            # Get changed files
+            try:
+                diff_output = git(worktree, ["diff", "--name-only", previous_head, current_head], cwd=worktree)
+                changed_files = [f.strip() for f in diff_output.splitlines() if f.strip()]
+            except Exception:
+                # If diff fails, rebuild from scratch
+                return self.build(worktree=worktree)
+            
+            if not changed_files:
+                # No file changes - return cached model
+                return previous_world_model
+            
+        except Exception:
+            # If we can't compute changes, rebuild from scratch
+            return self.build(worktree=worktree)
+        
+        # For now, if there are changes, rebuild from scratch
+        # TODO: In future, implement true incremental updates (only update changed file entries)
+        # This is a conservative approach that maintains correctness
+        return self.build(worktree=worktree)
+
     def build(self, *, worktree: Path) -> dict[str, Any]:
         # Normalize to an absolute, resolved root for consistent relative-path calculations.
         root = worktree.resolve()
@@ -270,6 +314,7 @@ class WorldModelBuilder:
 
         test_files = sorted([p for p in tracked if _is_test_path(p)])[: max(0, int(self.max_test_files))]
 
+        # spec/ = orchestrator/task metadata (contracts, objective contracts), NOT repository docs
         spec_dirs = ["spec"]
         specs = _scan_spec_blocks(
             repo_root=root,

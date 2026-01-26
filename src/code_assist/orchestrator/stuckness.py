@@ -36,14 +36,20 @@ def failure_signature(*, primary_error: str | None, failed_gates: Iterable[str] 
 def is_evidence_patch(touched_paths: list[str]) -> bool:
     """
     Evidence = tests or spec/docs updates that plausibly create new oracle coverage.
+    
+    Note: 
+    - `spec/` = orchestrator/task metadata (contracts, objective contracts)
+    - `docs/` = repository documentation (user-facing docs)
+    Both can provide evidence of progress.
     """
     for p in touched_paths or []:
         p = str(p)
         if p.startswith("tests/"):
             return True
-        if p.startswith("spec/") or p.startswith("spec/"):
+        if p.startswith("spec/"):  # Orchestrator/task metadata
             return True
         if p.endswith(".md") and (p.startswith("docs/") or p.startswith("spec/")):
+            # docs/ = repo docs, spec/ = orchestrator metadata
             return True
     return False
 

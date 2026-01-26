@@ -76,13 +76,37 @@ class MockAgent(WorkAgent):
         # (Creating README.md can conflict if it already exists, even untracked.)
         tracked = ((pack.get("repo_map") or {}).get("tracked_files_sample") or []) if isinstance(pack, dict) else []
         tracked = [p for p in tracked if isinstance(p, str) and p and not p.startswith(".code_assist/")]
-        target_rel = next((p for p in tracked if p.endswith(".py")), None) or (tracked[0] if tracked else None)
+        node_action_space = (pack.get("node_action_space") or {}) if isinstance(pack, dict) else {}
+        allowed_prefixes = node_action_space.get("allowed_prefixes") or []
+        allowed_prefixes = [p for p in allowed_prefixes if isinstance(p, str) and p]
+
+        def _is_allowed_path(path: str) -> bool:
+            # Exact match allowance for single-file entries like "README.md"
+            if path in allowed_prefixes:
+                return True
+            return any(path.startswith(prefix) for prefix in allowed_prefixes if prefix.endswith("/"))
+
+        if allowed_prefixes:
+            tracked_allowed = [p for p in tracked if _is_allowed_path(p)]
+        else:
+            tracked_allowed = tracked
+
+        # Prefer markdown docs for docs-oriented action spaces, else fall back to README.md, else any allowed file.
+        target_rel = (
+            next((p for p in tracked_allowed if p.startswith("docs/") and p.endswith(".md")), None)
+            or (("README.md" if _is_allowed_path("README.md") else None) if allowed_prefixes else "README.md")
+            or (tracked_allowed[0] if tracked_allowed else None)
+        )
         if target_rel is None:
             target_rel = "README.md"
 
         target = worktree / target_rel
         old_text = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
-        suffix = f"\n# noop (mock fallback attempt {attempt})\n" if target_rel.endswith(".py") else f"\nnoop {attempt}\n"
+        # Keep the change tiny and deterministic, but try to be non-disruptive in docs files.
+        if target_rel.endswith(".py"):
+            suffix = f"\n# noop (mock fallback attempt {attempt})\n"
+        else:
+            suffix = f"\nnoop (mock fallback attempt {attempt})\n"
         new_text = old_text + suffix
 
         old_lines = old_text.splitlines()

@@ -34,7 +34,11 @@ def test_rollback_records_event_and_clean_removes_worktree(tmp_path: Path) -> No
     orch = Orchestrator.for_repo(repo, agent="mock")
     orch.init_repo_state()
     task = orch.create_task(objective="Fix demo", task_type="bugfix")
-    verdict = orch.run_task(task_id=task.task_id, target_branch="main", max_repairs=2)
+    # Approve merge so the task can promote
+    approval_path = repo / ".code_assist" / "approvals" / f"{task.task_id}.json"
+    approval_path.parent.mkdir(parents=True, exist_ok=True)
+    approval_path.write_text('{"approved": true}\n', encoding="utf-8")
+    verdict = orch.run_task(task_id=task.task_id, target_branch="main", max_repairs=2, promote_mode="merge")
     assert verdict.status == "PASS"
 
     wt = orch.workspace.worktree_path(task.task_id)

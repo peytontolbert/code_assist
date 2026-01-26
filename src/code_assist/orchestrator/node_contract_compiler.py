@@ -9,6 +9,20 @@ from code_assist.orchestrator.contract_compiler import infer_docs_as_tests_langu
 
 
 @dataclass(frozen=True)
+class ActionSpace:
+    """
+    Contract-derived action space constraints (Axiom A3: computably enumerable).
+    
+    This is derived from node objectives, contract tags, and node roles by the
+    contract compiler, following ASI.md principles.
+    """
+
+    allowed_prefixes: list[str]
+    can_modify_files: bool
+    derivation_reason: str  # for audit/debugging
+
+
+@dataclass(frozen=True)
 class NodeContract:
     """
     Deterministic, policy-safe node-local contract materializer.
@@ -22,6 +36,7 @@ class NodeContract:
     has_acceptance: bool
     has_invariants: bool
     docs_as_tests_language: str  # "python" | "javascript"
+    action_space: ActionSpace  # Contract-derived action space constraints
 
 
 _TAG_RE = re.compile(r"^\s*(ACCEPTANCE|INVARIANT)\s*:\s*([A-Za-z0-9_.-]+)\s*$")
@@ -115,19 +130,165 @@ def _render_node_contract_stub(*, node: PlanNode, safe_node: str) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _derive_action_space(
+    *,
+    node: PlanNode,
+    contract_text: str,
+    task_objective: str | None = None,
+) -> ActionSpace:
+    """
+    Derive action space constraints from node objective, contract, and role.
+    
+    This implements ASI.md's Contract Compiler principle: "turn goals into verifiers + constraints".
+    The action space is computably enumerable (Axiom A3) and derived from contract semantics,
+    not hardcoded.
+    
+    Args:
+        node: The plan node with objective, role, and allowed_prefixes
+        contract_text: The contract file text (may include ACTION_SPACE tags)
+        task_objective: Optional task-level objective for context
+    
+    Returns:
+        ActionSpace with derived constraints and derivation reason
+    """
+    # Check for explicit ACTION_SPACE tag in contract (highest priority)
+    action_space_tag_re = re.compile(r"^\s*ACTION_SPACE\s*:\s*(.+?)\s*$", re.IGNORECASE)
+    for ln in contract_text.splitlines():
+        m = action_space_tag_re.match(ln)
+        if m:
+            # Parse explicit action space specification
+            spec = m.group(1).strip()
+            # Format: "prefix1,prefix2,..." or "read-only" or "docs-only"
+            if spec.lower() == "read-only":
+                return ActionSpace(
+                    allowed_prefixes=[],
+                    can_modify_files=False,
+                    derivation_reason=f"Explicit ACTION_SPACE:read-only tag in contract",
+                )
+            elif spec.lower() == "docs-only":
+                return ActionSpace(
+                    allowed_prefixes=["docs/", "README.md"],
+                    can_modify_files=True,
+                    derivation_reason=f"Explicit ACTION_SPACE:docs-only tag in contract",
+                )
+            else:
+                # Parse comma-separated prefixes
+                prefixes = [p.strip() for p in spec.split(",") if p.strip()]
+                return ActionSpace(
+                    allowed_prefixes=prefixes,
+                    can_modify_files=len(prefixes) > 0,
+                    derivation_reason=f"Explicit ACTION_SPACE tag in contract: {spec}",
+                )
+    
+    # Derive from node.allowed_prefixes if present (from planner)
+    node_allowed_prefixes = list(getattr(node, "allowed_prefixes", []) or [])
+    if node_allowed_prefixes:
+        return ActionSpace(
+            allowed_prefixes=node_allowed_prefixes,
+            can_modify_files=True,
+            derivation_reason=f"Derived from node.allowed_prefixes (planner-specified)",
+        )
+    
+    # Derive from objective semantics (docs-only detection)
+    objective = (node.objective or "").strip().lower()
+    task_obj = (task_objective or "").strip().lower()
+    combined_obj = f"{objective} {task_obj}".lower()
+    
+    docs_keywords = [
+        "docs", "documentation", "readme", "changelog",
+        "cli.md", "agents.md", "config.md", "dashboard.md",
+    ]
+    is_docsish = any(kw in combined_obj for kw in docs_keywords)
+    
+    if is_docsish:
+        # For docs tasks, allow modifying repository docs (docs/), NOT orchestrator specs (spec/).
+        # spec/ is orchestrator/task metadata, docs/ is actual repository documentation.
+        return ActionSpace(
+            allowed_prefixes=["docs/", "README.md"],
+            can_modify_files=True,
+            derivation_reason=f"Derived from objective semantics: contains docs-related keywords (allows repo docs/, not orchestrator spec/)",
+        )
+    
+    # Derive from node_id for canonical retrieve nodes (ASI: search/retrieval is read-only)
+    node_id = (node.node_id or "").strip().lower()
+    if node_id == "retrieve":
+        # Retrieve nodes are for gathering context via search/retrieval, not modifying files
+        # This aligns with ASI.md Component 3: Search + scheduler (completeness + compute allocation)
+        return ActionSpace(
+            allowed_prefixes=[],
+            can_modify_files=False,
+            derivation_reason=f"Derived from node_id: {node_id} (retrieve nodes are read-only per ASI.md)",
+        )
+    
+    # Derive from node role
+    node_role = (getattr(node, "role", None) or "").strip().lower()
+    if node_role in ["retrieve", "read", "analyze", "review"]:
+        # Read-only roles typically don't modify files
+        return ActionSpace(
+            allowed_prefixes=[],
+            can_modify_files=False,
+            derivation_reason=f"Derived from node role: {node_role} (read-only role)",
+        )
+    
+    # Default: allow all files (most permissive, but can be constrained by policy)
+    return ActionSpace(
+        allowed_prefixes=[],  # Empty means no prefix restriction (all files allowed)
+        can_modify_files=True,
+        derivation_reason="Default: no constraints derived (policy engine may apply task-type constraints)",
+    )
+
+
+def derive_node_action_space(
+    *,
+    node: PlanNode,
+    task_objective: str | None = None,
+    contract_text: str = "",
+) -> ActionSpace:
+    """
+    Derive action space for a node without requiring a full contract compilation.
+    
+    This is useful for nodes with verify_profile="no_gates" (like retrieve nodes)
+    where we still need action space constraints but don't need a contract file.
+    
+    Args:
+        node: The plan node
+        task_objective: Optional task-level objective for context
+        contract_text: Optional contract text (if available)
+    
+    Returns:
+        ActionSpace with derived constraints
+    """
+    return _derive_action_space(
+        node=node,
+        contract_text=contract_text,
+        task_objective=task_objective,
+    )
+
+
 def compile_node_contract(
     *,
     node: PlanNode,
     worktree: Path,
+    task_objective: str | None = None,
     out_dir_rel: str | None = None,
 ) -> NodeContract | None:
     """
-    Materialize a node contract into the worktree.
+    Materialize a node contract into the worktree and derive action space.
+    
+    This implements ASI.md's Contract Compiler principle: "turn goals into verifiers + constraints".
+    The action space is derived from node objectives, contract tags, and node roles.
 
     Behavior:
     - If `spec/<...>/<node_id>.md` exists, return it (do NOT overwrite).
     - If the node objective contains ACCEPTANCE/INVARIANT tags, write it verbatim as the contract (once).
     - Otherwise, draft a deterministic failing stub from acceptance_criteria (once).
+    - Derives action space constraints from contract, objective, and role.
+    
+    Args:
+        node: The plan node
+        worktree: Worktree path
+        task_objective: Optional task-level objective for action space derivation
+        out_dir_rel: Optional output directory relative to worktree
     """
     if (node.verify_profile or "").strip() == "no_gates":
         return None
@@ -163,12 +324,21 @@ def compile_node_contract(
             has_inv = True
 
     lang = infer_docs_as_tests_language(txt)
+    
+    # Derive action space from contract, objective, and role (ASI-aligned)
+    action_space = _derive_action_space(
+        node=node,
+        contract_text=txt,
+        task_objective=task_objective,
+    )
+    
     return NodeContract(
         spec_dir_rel=out_dir_rel,
         spec_file_rel=spec_file_rel,
         has_acceptance=bool(has_acc),
         has_invariants=bool(has_inv),
         docs_as_tests_language=lang,
+        action_space=action_space,
     )
 
 

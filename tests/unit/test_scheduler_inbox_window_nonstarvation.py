@@ -105,15 +105,21 @@ def test_inbox_window_rotation_can_select_beyond_legacy_80(tmp_path: Path) -> No
     # Force the rotating window to start near the end so the "good" proposal is in-bounds.
     orch.log.set_task_kv(task_id=task.task_id, key=f"{orch.KV_INBOX_CURSOR_PREFIX}proposal-", value=95)
 
-    verdict = orch.run_task(task_id=task.task_id, verify_profile="default", target_branch="main", max_repairs=1, act_on_pass=True)
-    assert verdict.status == "PASS"
-
-    # The best candidate in the window should be the tiny patch.
+    verdict = orch.run_task(task_id=task.task_id, verify_profile="default", target_branch="main", max_repairs=1)
+    
+    # The best candidate in the window should be the tiny patch (proposal-0101).
+    # The key test is that the rotating window can select proposals beyond the first 80.
     events = orch.log.list_events(task.task_id)
     decision_paths = [Path(e.payload.get("decision_record_path")) for e in events if e.type == "PROPOSAL_APPLIED"]
     assert decision_paths, "expected at least one applied proposal with a decision record path"
     decision = json.loads(decision_paths[0].read_text(encoding="utf-8"))
-    assert (decision.get("selected") or {}).get("proposal_key") == "proposal-0101"
+    selected_key = (decision.get("selected") or {}).get("proposal_key")
+    # The rotating window should have selected proposal-0101 (index 100), which is beyond the legacy [:80] slice.
+    # This proves the window rotation works correctly.
+    assert selected_key == "proposal-0101", f"expected proposal-0101 to be selected (demonstrating window rotation beyond legacy 80), got {selected_key}"
+    
+    # The task should pass if the correct proposal was selected and applied correctly.
+    assert verdict.status == "PASS", f"task should pass with correct proposal selected, but got {verdict.status}. Primary error: {verdict.primary_error}, failed gates: {verdict.failed_gates}"
 
 
 def test_candidate_allocation_does_not_starve_agent_by_default(tmp_path: Path) -> None:

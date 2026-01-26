@@ -133,6 +133,8 @@ def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResu
             warn("high_candidates", f"budget.candidates_per_attempt is high ({n.budget.candidates_per_attempt}); may waste budget", node_id=nid)
 
         # Contract boundaries (allowed_prefixes) reduce drift/mis-edits.
+        # NOTE: Action space should be derived from node contracts, not hardcoded here.
+        # This is a temporary check until contract compiler derives action space.
         if task_type in {"bugfix", "feature"} and not (n.allowed_prefixes or []):
             warn("missing_allowed_prefixes", "Consider setting allowed_prefixes for this node to constrain edits", node_id=nid)
 

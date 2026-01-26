@@ -102,18 +102,15 @@ class HFLocalAgent(WorkAgent):
             "- Do minimal changes.\n"
             "- Do not edit .git/ or .code_assist/.\n"
             "\n"
-            "JSON schema:\n"
-            "{\n"
-            '  "summary": "...",\n'
-            '  "files_changed": ["..."],\n'
-            '  "risk_level": "low|medium|high",\n'
-            '  "how_to_test": ["..."],\n'
-            '  "assumptions": ["..."],\n'
-            '  "notes": ["..."],\n'
-            '  "patch": "diff --git a/<path> b/<path>\\n--- a/<path>\\n+++ b/<path>\\n@@ ...\\n-...\\n+...\\n"\n'
-            "}\n"
-            "\n"
-            "Important: The schema above is not an example. Do NOT copy any <...> tokens literally.\n"
+            "Required JSON keys:\n"
+            "- summary (string)\n"
+            "- files_changed (array of strings)\n"
+            "- risk_level (low|medium|high)\n"
+            "- how_to_test (array of strings)\n"
+            "- assumptions (array of strings)\n"
+            "- notes (array of strings)\n"
+            "- patch (string): a COMPLETE unified diff that starts with `diff --git a/... b/...` and includes\n"
+            "  `--- a/...` and `+++ b/...` headers.\n"
         )
 
     def _extract_json(self, s: str) -> dict[str, Any]:
@@ -308,8 +305,9 @@ class HFLocalAgent(WorkAgent):
                         "content": (
                             "Your previous output was rejected.\n"
                             f"Reason: {last_error}\n\n"
-                            "Regenerate VALID JSON ONLY with a COMPLETE unified diff.\n"
-                            "- Do NOT include any '<...>' tokens or placeholder text.\n"
+                            "Regenerate VALID JSON ONLY with ALL required fields, especially 'patch'.\n"
+                            "- The 'patch' field MUST be a string containing a complete unified diff.\n"
+                            "- Do NOT include any placeholder tokens in diff headers.\n"
                             "- Choose real file paths from the repo.\n"
                             "- Only touch files under the allowed prefixes.\n"
                             "- If there are truly no doc changes needed, return an empty patch string \"\" and explain in notes.\n"
@@ -321,7 +319,11 @@ class HFLocalAgent(WorkAgent):
                 obj = self._extract_json(out)
                 patch = obj.get("patch")
                 if not isinstance(patch, str):
-                    raise ValueError("Model JSON missing 'patch' (must be a string)")
+                    keys = list(obj.keys()) if isinstance(obj, dict) else []
+                    raise ValueError(
+                        f"Model JSON missing required 'patch' field (must be a string). "
+                        f"Found keys: {keys if keys else 'none'}"
+                    )
                 patch = normalize_patch_text(patch)
                 # Allow explicit no-op.
                 if patch.strip() == "":
@@ -330,9 +332,14 @@ class HFLocalAgent(WorkAgent):
                 # Guard against placeholder diffs like `diff --git...` / `...` which `git apply` will reject.
                 if "diff --git..." in patch or any(line.strip() == "..." for line in patch.splitlines()):
                     raise ValueError("Model returned a placeholder diff; patch must be complete and contain no '...'")
-                # Guard against copying prompt/schema tokens.
-                if "<" in patch and ">" in patch:
-                    raise ValueError("Model returned schema-style '<...>' placeholders; patch must use real paths and hunks")
+                # Guard against placeholder tokens in patch headers (but allow '<'/'>' in file content).
+                header_lines = [
+                    line
+                    for line in patch.splitlines()
+                    if line.startswith("diff --git ") or line.startswith("--- ") or line.startswith("+++ ")
+                ]
+                if any("<" in line or ">" in line for line in header_lines):
+                    raise ValueError("Model returned placeholder tokens in diff headers; patch must use real paths")
                 lines = patch.splitlines()
                 has_diff_header = any(line.startswith("diff --git a/") and " b/" in line for line in lines)
                 has_minus_header = any(line.startswith("--- a/") for line in lines)

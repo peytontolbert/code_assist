@@ -53,7 +53,14 @@ from code_assist.orchestrator.stuckness import (
 from code_assist.orchestrator.risk import RiskDecision, compute_risk_decision
 from code_assist.orchestrator.typed_ops import TypedOpError, translate_ops_to_patch
 from code_assist.orchestrator.contract_compiler import compile_objective_contract, objective_has_contract_tags, render_contract_stub, ObjectiveContract
-from code_assist.orchestrator.node_contract_compiler import NodeContract, compile_node_contract, node_has_contract_tags, derive_node_action_space, ActionSpace
+from code_assist.orchestrator.node_contract_compiler import (
+    NodeContract,
+    compile_node_contract,
+    node_has_contract_tags,
+    derive_node_action_space,
+    derive_task_action_space,
+    ActionSpace,
+)
 from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
 
 
@@ -1012,6 +1019,16 @@ class Orchestrator:
         if bad:
             nid = str(node_id or "").strip() or "<unknown>"
             raise PolicyError(f"node_allowed_prefixes_violation:{nid}:touched={bad}:allowed_prefixes={prefixes}")
+
+    def _enforce_docs_only_guardrail(self, *, touched_paths: list[str]) -> None:
+        """
+        Docs-ish objective guardrail:
+        If a patch does not touch `docs/` or `README.md`, reject with a stable, clear policy reason.
+        """
+        touched = [str(x) for x in (touched_paths or [])]
+        docs_touched = any(p == "README.md" or p.startswith("docs/") for p in touched)
+        if not docs_touched:
+            raise PolicyError(f"Docs objective requires touching docs/ or README.md; touched={touched!r}")
 
     def _maybe_compile_objective_contract(
         self,
@@ -2517,6 +2534,10 @@ class Orchestrator:
                 effective_action_space = action_space
             elif node_contract and node_contract.action_space:
                 effective_action_space = node_contract.action_space
+            elif node_allowed_prefixes is None:
+                # Task-level evaluation path (no node context): derive task action space from objective.
+                # This ensures docs-ish constraints are applied consistently even outside DAG nodes.
+                effective_action_space = derive_task_action_space(task_objective=task.objective or "")
             
             if effective_action_space:
                 
@@ -2527,7 +2548,11 @@ class Orchestrator:
                         f"Reason: {effective_action_space.derivation_reason}"
                     )
                 
-                # Enforce allowed_prefixes constraint
+                # Docs-only guardrail (stable error reason before generic policy).
+                if str(effective_action_space.kind or "") == "docs_only":
+                    self._enforce_docs_only_guardrail(touched_paths=list(touched))
+
+                # Enforce allowed_prefixes constraint (strict: all touched paths must be under prefixes).
                 if effective_action_space.allowed_prefixes:
                     self._enforce_allowed_prefixes(
                         allowed_prefixes=effective_action_space.allowed_prefixes,
@@ -5709,8 +5734,12 @@ class Orchestrator:
                                 patch_text = normalize_patch_text(generated.patch_text)
                                 try:
                                     touched = self.policy.touched_paths(patch_text)
-                                    # Note: Contract-derived action space enforcement is handled in _evaluate_candidate_patch
-                                    # For task-level proposals (no node), rely on task-type policy constraints
+                                    # Task-level action space enforcement (no node context).
+                                    # Ensures docs-ish objectives reject non-docs patches with a stable reason,
+                                    # before generic prod/test heuristics fire.
+                                    task_as = derive_task_action_space(task_objective=task.objective or "")
+                                    if str(task_as.kind or "") == "docs_only":
+                                        self._enforce_docs_only_guardrail(touched_paths=list(touched))
                                     self.policy.validate_patch_text(patch_text, task_type=task.task_type)
                                 except PolicyError as e:
                                     proposals_rejected.append({"proposal_key": proposal_key, "reason": str(e), "agent": chosen_agent.name})
@@ -5935,6 +5964,17 @@ class Orchestrator:
                         selected_patch_touched = self.policy.touched_paths(read_and_normalize_patch(patch_path))
                     except Exception:
                         selected_patch_touched = []
+
+                    # Safety: if baseline is PASS and caller did not opt into acting-on-pass,
+                    # do not mutate the repo. Still record a rejection for observability.
+                    if baseline_verdict.status == "PASS" and (not bool(act_on_pass)):
+                        reason = "baseline_pass_no_act_on_pass"
+                        proposals_rejected.append({"proposal_key": proposal_key, "reason": reason})
+                        self.log.append(Event(task_id=task_id, type="PROPOSAL_REJECTED", payload={"proposal_key": proposal_key, "reason": reason}))
+                        self.log.mark_proposal_consumed(task_id, proposal_key)
+                        # Nothing to repair; keep baseline PASS.
+                        self._emit_phase(task_id=task_id, phase="THINK", state="ENDED", attempt=attempt, selected=False)
+                        break
 
                     # Capture the failure signature that led to this attempt (for episodic memory on success).
                     failure_text_for_memory = ""
@@ -6823,11 +6863,13 @@ class Orchestrator:
             self.log.append(Event(task_id=task_id, type="NODE_CONTRACT_ERROR", payload={"node_id": node.node_id, "error": str(e)}))
             node_contract = None
         
-        # For retrieve nodes (and other no_gates nodes), derive action space even if contract is None.
-        # This ensures ASI.md compliance: retrieve nodes are read-only (search/retrieval only).
+        # Derive action space even if contract is None.
+        # This ensures ASI.md compliance without requiring a materialized node contract file:
+        # - retrieve nodes are read-only (search/retrieval only)
+        # - docs-ish objectives can be constrained to docs-only even when act_on_pass=False
         # We'll store the derived action space separately and use it in policy enforcement.
         derived_action_space: ActionSpace | None = None
-        if node_contract is None and (node.node_id or "").strip().lower() == "retrieve":
+        if node_contract is None:
             try:
                 derived_action_space = derive_node_action_space(node=node, task_objective=task.objective, contract_text="")
             except Exception:
@@ -7190,6 +7232,10 @@ class Orchestrator:
                                         f"Node contract indicates read-only; touched={touched!r}. "
                                         f"Reason: {effective_action_space.derivation_reason}"
                                     )
+
+                                # Docs-only guardrail (stable reason before generic policy).
+                                if str(effective_action_space.kind or "") == "docs_only":
+                                    self._enforce_docs_only_guardrail(touched_paths=list(touched))
                                 
                                 # Enforce allowed_prefixes constraint
                                 if effective_action_space.allowed_prefixes:

@@ -20,6 +20,9 @@ class ActionSpace:
     allowed_prefixes: list[str]
     can_modify_files: bool
     derivation_reason: str  # for audit/debugging
+    # Structured hint for downstream enforcement / UX (avoid parsing derivation_reason).
+    # Examples: "default", "read_only", "docs_only"
+    kind: str = "default"
 
 
 @dataclass(frozen=True)
@@ -164,12 +167,14 @@ def _derive_action_space(
                     allowed_prefixes=[],
                     can_modify_files=False,
                     derivation_reason=f"Explicit ACTION_SPACE:read-only tag in contract",
+                    kind="read_only",
                 )
             elif spec.lower() == "docs-only":
                 return ActionSpace(
                     allowed_prefixes=["docs/", "README.md"],
                     can_modify_files=True,
                     derivation_reason=f"Explicit ACTION_SPACE:docs-only tag in contract",
+                    kind="docs_only",
                 )
             else:
                 # Parse comma-separated prefixes
@@ -178,6 +183,7 @@ def _derive_action_space(
                     allowed_prefixes=prefixes,
                     can_modify_files=len(prefixes) > 0,
                     derivation_reason=f"Explicit ACTION_SPACE tag in contract: {spec}",
+                    kind="default",
                 )
     
     # Derive from node.allowed_prefixes if present (from planner)
@@ -187,6 +193,7 @@ def _derive_action_space(
             allowed_prefixes=node_allowed_prefixes,
             can_modify_files=True,
             derivation_reason=f"Derived from node.allowed_prefixes (planner-specified)",
+            kind="default",
         )
     
     # Derive from objective semantics (docs-only detection)
@@ -207,6 +214,7 @@ def _derive_action_space(
             allowed_prefixes=["docs/", "README.md"],
             can_modify_files=True,
             derivation_reason=f"Derived from objective semantics: contains docs-related keywords (allows repo docs/, not orchestrator spec/)",
+            kind="docs_only",
         )
     
     # Derive from node_id for canonical retrieve nodes (ASI: search/retrieval is read-only)
@@ -218,6 +226,7 @@ def _derive_action_space(
             allowed_prefixes=[],
             can_modify_files=False,
             derivation_reason=f"Derived from node_id: {node_id} (retrieve nodes are read-only per ASI.md)",
+            kind="read_only",
         )
     
     # Derive from node role
@@ -228,6 +237,7 @@ def _derive_action_space(
             allowed_prefixes=[],
             can_modify_files=False,
             derivation_reason=f"Derived from node role: {node_role} (read-only role)",
+            kind="read_only",
         )
     
     # Default: allow all files (most permissive, but can be constrained by policy)
@@ -235,7 +245,20 @@ def _derive_action_space(
         allowed_prefixes=[],  # Empty means no prefix restriction (all files allowed)
         can_modify_files=True,
         derivation_reason="Default: no constraints derived (policy engine may apply task-type constraints)",
+        kind="default",
     )
+
+
+def derive_task_action_space(*, task_objective: str) -> ActionSpace:
+    """
+    Derive a task-level action space when there is no node context.
+
+    This is used for task-level proposals/evaluation paths that don't have a PlanNode/node contract.
+    We intentionally reuse the same derivation logic as node action spaces by constructing a
+    minimal synthetic node and passing the task objective via `task_objective`.
+    """
+    synthetic = PlanNode(node_id="task", title="task", objective="")
+    return _derive_action_space(node=synthetic, contract_text="", task_objective=task_objective)
 
 
 def derive_node_action_space(

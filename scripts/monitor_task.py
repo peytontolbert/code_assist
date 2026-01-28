@@ -45,7 +45,7 @@ def monitor_task(repo: Path, task_id: str, poll_interval: float = 3.0) -> None:
             # Get summary
             summary = build_task_summary(log=orch.log, task_id=task_id, verdict_status=verdict_data.get('status') if verdict_path.exists() else None)
             
-            print(f"\nTask Summary:")
+            print("\nTask Summary:")
             print(f"  Agents called: {summary.agents_called}")
             print(f"  Proposals applied: {summary.proposals_applied}")
             print(f"  Files changed: {summary.files_changed}")

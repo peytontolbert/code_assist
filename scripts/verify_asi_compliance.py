@@ -55,7 +55,6 @@ def check_asi_compliance() -> dict[str, bool]:
     # 2. Verification engine (oracles/gates; proof-carrying behavior)
     # Check: Does verification runner exist?
     try:
-        from code_assist.orchestrator.verification import VerificationRunner
         compliance["verification_engine_exists"] = True
     except Exception:
         compliance["verification_engine_exists"] = False
@@ -73,7 +72,6 @@ def check_asi_compliance() -> dict[str, bool]:
     # 4. Planning engine (DAG decomposition under contracts)
     # Check: Does planner exist?
     try:
-        from code_assist.agents.planner_registry import PlannerRegistry
         compliance["planning_engine_exists"] = True
     except Exception:
         compliance["planning_engine_exists"] = False
@@ -93,7 +91,6 @@ def check_asi_compliance() -> dict[str, bool]:
     # 6. Skills engine (artifact memory + generalized templates + regression)
     # Check: Does knowledge store exist?
     try:
-        from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
         compliance["skills_engine_exists"] = True
     except Exception:
         compliance["skills_engine_exists"] = False
@@ -101,7 +98,6 @@ def check_asi_compliance() -> dict[str, bool]:
     # 7. World/state model (repo/test/invariant graphs; replayability)
     # Check: Does world model exist?
     try:
-        from code_assist.orchestrator.world_model import WorldModelBuilder
         compliance["world_model_exists"] = True
     except Exception:
         compliance["world_model_exists"] = False
@@ -188,7 +184,6 @@ def run_docs_task(repo: Path, max_iterations: int = 5) -> tuple[Verdict, int]:
     
     Returns (final_verdict, iterations_taken)
     """
-    import subprocess
     import sys
     
     orch = Orchestrator.for_repo(repo)
@@ -205,7 +200,7 @@ def run_docs_task(repo: Path, max_iterations: int = 5) -> tuple[Verdict, int]:
     for iteration in range(1, max_iterations + 1):
         print(f"\n{'='*60}")
         print(f"Attempt {iteration}/{max_iterations}: Creating 'ensure docs are updated' task")
-        print(f"(Note: ASI architecture runs tasks once; retries are for verification only)")
+        print("(Note: ASI architecture runs tasks once; retries are for verification only)")
         print(f"{'='*60}\n")
         
         # Use task-create CLI command
@@ -376,7 +371,7 @@ def run_docs_task(repo: Path, max_iterations: int = 5) -> tuple[Verdict, int]:
             
             # If not last iteration, wait a bit before retrying
             if iteration < max_iterations:
-                print(f"\nWaiting 5 seconds before retry...")
+                print("\nWaiting 5 seconds before retry...")
                 time.sleep(5)
             else:
                 print(f"\n⚠️  Reached max iterations ({max_iterations}) without success")

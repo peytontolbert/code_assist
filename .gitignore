@@ -7,8 +7,8 @@ __pycache__/
 example/
 nextsteps.md
 research.md
-.code_assist/
 todo.md
 build/
 ASI.md
 spec/
+.code_assist/

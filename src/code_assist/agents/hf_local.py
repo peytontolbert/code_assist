@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,12 @@ class HFLocalConfig:
     device: str | None = None  # "cpu" | "cuda" | "auto"
     max_new_tokens: int = 512
     temperature: float = 0.2
+    context_chunk_chars: int = 8000
+    context_chunk_tokens: int = 0
     # Restrict which physical GPUs torch can see (e.g. "0,1"). If unset, defaults to
     # CODE_ASSIST_CUDA_VISIBLE_DEVICES or "0,1".
     cuda_visible_devices: str | None = None
+    require_cuda: bool = False
 
 
 class HFLocalAgent(WorkAgent):
@@ -69,9 +73,12 @@ class HFLocalAgent(WorkAgent):
         # Prefer HF-specific temperature (the orchestrator base params also carry OpenAI's "temperature",
         # which may be 0.0 and is incompatible with sampling-based generation).
         temperature = float(params.get("hf_temperature") or params.get("temperature") or 0.2)
+        context_chunk_chars = int(params.get("context_chunk_chars") or params.get("hf_context_chunk_chars") or 8000)
+        context_chunk_tokens = int(params.get("context_chunk_tokens") or params.get("hf_context_chunk_tokens") or 0)
         cuda_visible_devices = (
             str(params.get("cuda_visible_devices") or params.get("hf_cuda_visible_devices") or "").strip() or None
         )
+        require_cuda = str(params.get("require_cuda") or params.get("hf_require_cuda") or "false").lower() in {"1", "true", "yes", "y"}
         return cls(
             HFLocalConfig(
                 model_id=model_id,
@@ -80,7 +87,10 @@ class HFLocalAgent(WorkAgent):
                 device=device,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
+                context_chunk_chars=context_chunk_chars,
+                context_chunk_tokens=context_chunk_tokens,
                 cuda_visible_devices=cuda_visible_devices,
+                require_cuda=require_cuda,
             )
         )
 
@@ -112,6 +122,69 @@ class HFLocalAgent(WorkAgent):
             "- patch (string): a COMPLETE unified diff that starts with `diff --git a/... b/...` and includes\n"
             "  `--- a/...` and `+++ b/...` headers.\n"
         )
+
+    def _chunk_text_char(self, text: str) -> list[str]:
+        chunk_size = max(1000, int(self.config.context_chunk_chars))
+        if not text:
+            return []
+        if len(text) <= chunk_size:
+            return [text]
+        chunks: list[str] = []
+        buf: list[str] = []
+        buf_len = 0
+        for line in text.splitlines(keepends=True):
+            if len(line) > chunk_size:
+                # Flush current buffer first to preserve ordering.
+                if buf:
+                    chunks.append("".join(buf))
+                    buf = []
+                    buf_len = 0
+                # Split oversized line into chunk-sized slices.
+                for i in range(0, len(line), chunk_size):
+                    chunks.append(line[i : i + chunk_size])
+                continue
+            if buf_len + len(line) > chunk_size and buf:
+                chunks.append("".join(buf))
+                buf = []
+                buf_len = 0
+            buf.append(line)
+            buf_len += len(line)
+        if buf:
+            chunks.append("".join(buf))
+        return chunks
+
+    def _chunk_text(self, text: str, *, tokenizer: Any | None = None) -> tuple[list[str], str]:
+        token_chunk_limit = int(getattr(self.config, "context_chunk_tokens", 0) or 0)
+        if tokenizer is not None and token_chunk_limit > 0:
+            try:
+                max_len = int(getattr(tokenizer, "model_max_length", 0) or 0)
+            except Exception:
+                max_len = 0
+            # Keep a safety margin for system/user framing and JSON parsing.
+            if max_len and max_len < 1_000_000:
+                if max_len <= 512:
+                    token_chunk_limit = min(token_chunk_limit, max_len)
+                else:
+                    token_chunk_limit = min(token_chunk_limit, max(256, max_len - 512))
+            if token_chunk_limit <= 0:
+                return self._chunk_text_char(text), "char"
+            try:
+                token_ids = tokenizer.encode(text, add_special_tokens=False)
+            except Exception:
+                token_ids = []
+            if not token_ids:
+                return self._chunk_text_char(text), "char"
+            if len(token_ids) <= token_chunk_limit:
+                return [text], "token"
+            chunks: list[str] = []
+            for i in range(0, len(token_ids), token_chunk_limit):
+                piece = tokenizer.decode(token_ids[i : i + token_chunk_limit], skip_special_tokens=True)
+                chunks.append(piece)
+            # Integrity check: if decode/concat diverges, fall back to char chunking.
+            if "".join(chunks) != text:
+                return self._chunk_text_char(text), "char"
+            return chunks, "token"
+        return self._chunk_text_char(text), "char"
 
     def _extract_json(self, s: str) -> dict[str, Any]:
         # Kept for backward compatibility; delegate to shared robust extractor.
@@ -153,6 +226,8 @@ class HFLocalAgent(WorkAgent):
                     "Or for CUDA: follow PyTorch's official installation instructions for your platform."
                 ) from e
             raise
+        if bool(self.config.require_cuda) and not torch.cuda.is_available():
+            raise RuntimeError("hf_local requires CUDA but torch.cuda.is_available() is False")
 
         try:
             tokenizer = AutoTokenizer.from_pretrained(
@@ -161,12 +236,18 @@ class HFLocalAgent(WorkAgent):
                 local_files_only=self.config.local_files_only,
                 use_fast=True,
             )
+            cfg_device = (self.config.device or "auto").strip().lower()
+            wants_cuda = cfg_device in {"auto", "cuda"} or cfg_device.startswith("cuda")
+            use_cuda = torch.cuda.is_available() and wants_cuda
+            device_map = None
+            if use_cuda:
+                device_map = "auto" if cfg_device in {"auto", "cuda"} else {"": cfg_device}
             model = AutoModelForCausalLM.from_pretrained(
                 self.config.model_id,
                 cache_dir=self.config.cache_dir,
                 local_files_only=self.config.local_files_only,
-                torch_dtype=torch.float16 if torch.cuda.is_available() else None,
-                device_map="auto" if torch.cuda.is_available() else None,
+                torch_dtype=torch.float16 if use_cuda else None,
+                device_map=device_map if use_cuda else None,
             )
         except Exception as e:
             error_msg = str(e)
@@ -215,7 +296,7 @@ class HFLocalAgent(WorkAgent):
         # Load model and tokenizer (cached after first load)
         tokenizer, model = self._load_model_and_tokenizer()
 
-        pack_text = Path(context_pack_path).read_text(encoding="utf-8")
+        pack_text = Path(context_pack_path).read_text(encoding="utf-8", errors="replace")
         try:
             pack_obj = json.loads(pack_text)
         except Exception:
@@ -226,14 +307,19 @@ class HFLocalAgent(WorkAgent):
             else []
         )
         allowed_prefixes = [p for p in allowed_prefixes if isinstance(p, str) and p]
+        context_chunks, chunking_mode = self._chunk_text(pack_text, tokenizer=tokenizer)
+        context_hash = hashlib.sha256(pack_text.encode("utf-8")).hexdigest()
+        total_chunks = len(context_chunks)
         user = (
             f"task_id={task_id}\n"
             f"attempt={attempt}\n"
             f"repo_root={repo_root}\n"
             f"worktree={worktree}\n\n"
             f"Allowed prefixes for this node: {allowed_prefixes}\n\n"
-            "Here is the context pack JSON:\n"
-            f"{pack_text}\n"
+            "Context pack JSON is provided in chunked form below. Treat all chunks as a single document.\n"
+            f"Context metadata: chars={len(pack_text)}, sha256={context_hash}, "
+            f"chunk_chars={int(self.config.context_chunk_chars)}, chunk_tokens={int(self.config.context_chunk_tokens)}, "
+            f"total_chunks={total_chunks}, chunking={chunking_mode}\n"
         )
 
         def _run(messages: list[dict[str, str]]) -> str:
@@ -243,6 +329,25 @@ class HFLocalAgent(WorkAgent):
             else:
                 text = "\n\n".join(m["content"] for m in messages if m.get("content"))
                 inputs = tokenizer(text, return_tensors="pt")
+
+            # Fail fast if the prompt would exceed model context length.
+            try:
+                max_len = int(getattr(tokenizer, "model_max_length", 0) or 0)
+            except Exception:
+                max_len = 0
+            try:
+                input_len = int(inputs.get("input_ids").shape[-1])  # type: ignore[union-attr]
+            except Exception:
+                input_len = 0
+            if max_len and max_len < 1_000_000:
+                total_needed = input_len + int(self.config.max_new_tokens)
+                if total_needed > max_len:
+                    raise RuntimeError(
+                        "hf_local prompt exceeds model context window. "
+                        f"input_tokens={input_len} max_new_tokens={int(self.config.max_new_tokens)} "
+                        f"total={total_needed} model_max_length={max_len}. "
+                        "Reduce context pack size (domain_knowledge/world_model bounds), or use a larger-context model."
+                    )
 
             # Handle device placement: when device_map="auto" is used, model.device might not exist
             # or the model might be split across devices. Get device from model parameters.
@@ -294,10 +399,17 @@ class HFLocalAgent(WorkAgent):
 
         last_error: Exception | None = None
         for retry in range(3):
-            messages: list[dict[str, str]] = [
-                {"role": "system", "content": self._kernel_prompt()},
-                {"role": "user", "content": user},
-            ]
+            messages: list[dict[str, str]] = [{"role": "system", "content": self._kernel_prompt()}]
+            messages.append({"role": "user", "content": user})
+            if context_chunks:
+                total_chunks = len(context_chunks)
+                for idx, chunk in enumerate(context_chunks, start=1):
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"[Context chunk {idx}/{total_chunks}]\n{chunk}",
+                        }
+                    )
             if retry and last_error is not None:
                 messages.append(
                     {
@@ -367,5 +479,3 @@ class HFLocalAgent(WorkAgent):
 
         # If all retries failed, surface the last error (or a generic failure).
         raise RuntimeError(f"hf_local failed to produce a valid patch after retries: {last_error}") from last_error
-
-

@@ -99,7 +99,7 @@ def test_lvs_prioritizes_docs_as_tests_when_acceptance_coverage_required(tmp_pat
         cwd=repo,
         lvs={
             "enabled": True,
-            "oracle_coverage_budget": {"min_acceptance_blocks": 1},
+            "oracle_coverage": {"min_acceptance_blocks": 1},
             "oracle_confidence_minimum_required": 0.0,
         },
     )

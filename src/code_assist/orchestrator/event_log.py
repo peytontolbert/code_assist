@@ -18,6 +18,15 @@ class SQLiteEventLog:
         # If set, events are also appended to: <jsonl_dir>/<task_id>/events.jsonl
         self.jsonl_dir = jsonl_dir
 
+    def __iter__(self) -> Iterator[Event]:
+        """
+        Iterate all events in insertion order.
+        """
+        with self._conn() as conn:
+            rows = conn.execute("SELECT ts, task_id, type, payload_json FROM events ORDER BY id ASC").fetchall()
+        for ts, tid, typ, payload_json in rows:
+            yield Event(ts=datetime.fromisoformat(ts), task_id=tid, type=typ, payload=json.loads(payload_json))
+
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path))
@@ -421,5 +430,4 @@ class SQLiteEventLog:
                 best_rate = rate
                 best_name = str(agent_name)
         return best_name
-
 

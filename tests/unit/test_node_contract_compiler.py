@@ -135,3 +135,19 @@ def test_node_allowed_prefixes_enforced_in_candidate_eval(tmp_path: Path) -> Non
     assert "node_allowed_prefixes_violation" in str(ev.get("policy", {}).get("reason") or "")
 
 
+def test_node_contract_compiler_docs_objective_sets_docs_only_action_space(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    node = PlanNode(
+        node_id="docs",
+        title="Docs",
+        objective="Update documentation for the CLI.",
+        verify_profile="general_strict",
+        acceptance_criteria=["Docs reflect current behavior"],
+    )
+    c = compile_node_contract(node=node, worktree=repo, task_objective="Update docs for the CLI")
+    assert c is not None
+    txt = (repo / c.spec_file_rel).read_text(encoding="utf-8")
+    assert "ACTION_SPACE: docs-only" in txt
+

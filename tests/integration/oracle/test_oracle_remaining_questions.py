@@ -4,7 +4,6 @@ import json
 import subprocess
 from pathlib import Path
 
-import pytest
 
 from code_assist.cli import oracle_trace_record, task_question
 from code_assist.orchestrator.models import DifferentialTracesGateSpec, GateSpec, PropertiesGateSpec, VerifyProfile

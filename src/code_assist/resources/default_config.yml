@@ -14,12 +14,15 @@ hf_local:
   model_id: meta-llama/Llama-3.2-3B-Instruct
   cache_dir: /data/checkpoints
   local_files_only: true
-  device: null
+  device: "cuda:0"
+  require_cuda: true
   max_new_tokens: 512
   temperature: 0.2
+  context_chunk_chars: 8000
+  context_chunk_tokens: 0
 
 routing:
-  preferred_agents: ["openai_compat", "hf_local", "mock"]
+  preferred_agents: ["openai_compat", "hf_local"]
 
 domain_knowledge:
   enabled: true
@@ -57,6 +60,11 @@ planning_search:
   max_hits_per_pattern: 50
   timeout_seconds: 8
 
+planning_parallel:
+  enabled: false
+  planners: ["openai_compat_planner", "hf_local_planner"]
+  max_workers: 3
+
 oracle_confidence:
   enabled: true
   # Policy threshold in [0,1]. 0.0 disables blocking by confidence.
@@ -66,11 +74,14 @@ oracle_coverage:
   enabled: true
   # "Coverage as a contract" budgets (0 disables each requirement).
   min_acceptance_blocks: 0
-  min_invariant_blocks: 0
+  min_invariant_blocks: 6
   min_golden_trace_cases: 0
   min_differential_cases: 0
   min_fuzz_iterations: 0
-  # Placeholder (not enforced yet unless a repo provides coverage tooling):
+  # Optional line-coverage threshold in [0,1]. When set, pytest gates are wrapped under coverage.py
+  # (best-effort, local runs only) and PASS can be downgraded if coverage is below threshold.
+  # If coverage tooling/artifacts are missing, the run reports `coverage_threshold_unavailable=true`
+  # but does not fail solely due to missing tooling.
   coverage_threshold: null
   critical_module_globs: []
 
@@ -80,6 +91,14 @@ lvs:
   stable_passes_before_soak: 1
   # How many recent verification events to scan for gate stats.
   history_limit: 200
+
+path_risk:
+  - glob: "security/**"
+    penalty: 0.2
+  - glob: "auth/**"
+    penalty: 0.2
+  - glob: ".github/**"
+    penalty: 0.1
 
 stuckness:
   enabled: true
@@ -95,4 +114,12 @@ stuckness:
   ask_human_after_stuck_events: 2
   escalate_model_after_stuck_events: 1
 
-
+cognitive_perfection:
+  enabled: false
+  # Promotion guardrails (CPM-CA v2):
+  require_all_gates: true
+  allow_empty_gates: false
+  min_merge_score_r0: 0.0
+  min_merge_score_r1: 0.0
+  min_merge_score_r2: 0.0
+  min_merge_score_r3: 0.0

@@ -19,6 +19,8 @@ from code_assist.orchestrator.adr_rfc import build_adr_index
 from code_assist.orchestrator.world_model import WorldModelBuilder
 from code_assist.retrieval.indexer import RepoIndexer
 from code_assist.retrieval.retriever import RepoRetriever
+from code_assist.orchestrator.blackboard_store import SQLiteBlackboardStore
+from code_assist.orchestrator.blackboard_models import ArtifactType, KnowledgeSource
 
 
 class ContextPackCompiler:
@@ -29,6 +31,7 @@ class ContextPackCompiler:
         profiles_dir: Path,
         *,
         knowledge: SQLiteKnowledgeStore | None = None,
+        blackboard: SQLiteBlackboardStore | None = None,
         domain_knowledge: DomainKnowledgeSettings | None = None,
         orchestrator_docs: OrchestratorDocsSettings | None = None,
         world_model: WorldModelSettings | None = None,
@@ -37,6 +40,7 @@ class ContextPackCompiler:
         self.artifacts_dir = artifacts_dir
         self.profiles_dir = profiles_dir
         self.knowledge = knowledge
+        self.blackboard = blackboard
         self.domain_knowledge = domain_knowledge or DomainKnowledgeSettings()
         self.orchestrator_docs = orchestrator_docs or OrchestratorDocsSettings()
         self.world_model = world_model or WorldModelSettings()
@@ -230,9 +234,32 @@ class ContextPackCompiler:
 
         # --- Domain knowledge (repo-authored; opt-in) ---
         dk = self.domain_knowledge
+        is_planning = str(pack_kind).strip().lower() == "planning"
+        is_docs_profile = "docs" in str(verify_profile).strip().lower()
+        # Planning packs must stay compact; they feed the planner agent which is sensitive to
+        # prompt prefill cost. For docs-focused verification profiles, keep packs compact too
+        # (both planning + execution) to avoid huge prefill/attention memory spikes.
+        # We keep this deterministic by applying caps here (without mutating the underlying config object).
+        dk_max_files = max(0, int(getattr(dk, "max_files", 25) or 0))
+        dk_max_excerpt_chars = max(0, int(getattr(dk, "max_excerpt_chars", 4000) or 0))
+        dk_top_k_snippets = max(0, int(getattr(dk, "top_k_snippets", 8) or 0))
+        if is_docs_profile:
+            dk_max_files = min(dk_max_files, 15)
+            dk_max_excerpt_chars = min(dk_max_excerpt_chars, 2000)
+            dk_top_k_snippets = min(dk_top_k_snippets, 8)
+        if is_planning:
+            dk_max_files = min(dk_max_files, 10)
+            dk_max_excerpt_chars = min(dk_max_excerpt_chars, 1200)
+            dk_top_k_snippets = min(dk_top_k_snippets, 5)
         dk_artifacts: dict[str, Any] = {
             "enabled": bool(getattr(dk, "enabled", False)),
             "config": dk.model_dump(mode="json"),
+            "effective_config": {
+                **dk.model_dump(mode="json"),
+                "max_files": dk_max_files,
+                "max_excerpt_chars": dk_max_excerpt_chars,
+                "top_k_snippets": dk_top_k_snippets,
+            },
             "pinned_docs": [],
             "dependency_manifests": [],
             "retrieval_snippets": [],
@@ -370,7 +397,7 @@ class ContextPackCompiler:
                     tracked = git(worktree, ["ls-files"], cwd=worktree).splitlines()
                     tracked = [p for p in tracked if p and not p.startswith(".code_assist/")]
                     pinned = _select_tracked_by_globs(tracked=tracked, globs=list(dk.always_include_globs or []))
-                    pinned = pinned[: max(0, int(dk.max_files))]
+                    pinned = pinned[:dk_max_files]
                     for rel in pinned:
                         abs_path = (worktree / rel).resolve()
                         try:
@@ -379,7 +406,7 @@ class ContextPackCompiler:
                             if int(abs_path.stat().st_size) > int(dk.max_file_bytes):
                                 continue
                             dk_artifacts["pinned_docs"].append(
-                                {"path": rel, "excerpt": _read_excerpt(abs_path=abs_path, max_chars=int(dk.max_excerpt_chars))}
+                                {"path": rel, "excerpt": _read_excerpt(abs_path=abs_path, max_chars=dk_max_excerpt_chars)}
                             )
                         except Exception:
                             continue
@@ -414,7 +441,7 @@ class ContextPackCompiler:
                                 if int(abs_path.stat().st_size) > int(dk.max_file_bytes):
                                     continue
                                 dk_artifacts["dependency_manifests"].append(
-                                    {"path": rel, "excerpt": _read_excerpt(abs_path=abs_path, max_chars=int(dk.max_excerpt_chars))}
+                                    {"path": rel, "excerpt": _read_excerpt(abs_path=abs_path, max_chars=dk_max_excerpt_chars)}
                                 )
                             except Exception:
                                 continue
@@ -427,7 +454,7 @@ class ContextPackCompiler:
                     # Use same query_text, but cap results separately.
                     doc_hits = self._retriever.search(
                         query_text=query_text,
-                        top_k=int(dk.top_k_snippets),
+                        top_k=dk_top_k_snippets,
                         path_allow_globs=allow_globs if allow_globs else None,
                     )
                     dk_artifacts["retrieval_snippets"] = [
@@ -452,7 +479,7 @@ class ContextPackCompiler:
                                 "rfc/**/*.md",
                                 "docs/rfc/**/*.md",
                             ],
-                            max_files=max(1, min(25, int(dk.max_files))),
+                            max_files=max(1, min(25, dk_max_files)),
                         )
                     except Exception:
                         dk_artifacts["adr_rfc"] = None
@@ -483,6 +510,12 @@ class ContextPackCompiler:
                     max_files = int(getattr(od, "max_files", 15))
                     max_file_bytes = int(getattr(od, "max_file_bytes", 120_000))
                     max_excerpt = int(getattr(od, "max_excerpt_chars", 4000))
+                    if is_docs_profile:
+                        max_files = min(max_files, 12)
+                        max_excerpt = min(max_excerpt, 2000)
+                    if is_planning:
+                        max_files = min(max_files, 8)
+                        max_excerpt = min(max_excerpt, 1200)
 
                     # Deterministic enumeration: sort by relative path.
                     files: list[Path] = sorted([p for p in root.rglob("*") if p.is_file()], key=lambda p: str(p))
@@ -556,7 +589,11 @@ class ContextPackCompiler:
 
         # --- World model (persistent, cached by HEAD) ---
         world_model_obj: dict[str, Any] | None = None
-        if worktree is not None and bool(getattr(self.world_model, "enabled", True)):
+        # Planning packs: omit world_model by default (it can be very large and pushes planner prompts
+        # into 100k+ tokens even with chunk wrappers).
+        # Docs-focused profiles: omit world_model in execution packs too; it isn't needed for docs gates
+        # and it commonly dominates token/memory budgets.
+        if (not is_planning) and (not is_docs_profile) and worktree is not None and bool(getattr(self.world_model, "enabled", True)):
             head = ""
             try:
                 head = git(worktree, ["rev-parse", "HEAD"], cwd=worktree).strip()
@@ -577,6 +614,7 @@ class ContextPackCompiler:
                     cached = self.knowledge.get_world_model(key=cache_key)
                 except Exception:
                     cached = None
+                cache_invalid = False
                 if isinstance(cached, dict) and cached:
                     # Defensive validation: ensure cached entry matches this worktree's HEAD/dirty.
                     try:
@@ -591,6 +629,7 @@ class ContextPackCompiler:
                     else:
                         # Treat invalid cached objects as a cache miss.
                         cached = None
+                        cache_invalid = True
 
                 if world_model_obj is None:
                     try:
@@ -609,7 +648,9 @@ class ContextPackCompiler:
                         )
                         # Priority 2.3: Try incremental build first
                         try:
-                            previous_wm = self.knowledge.get_world_model(key="latest") if self.knowledge else None
+                            previous_wm = None
+                            if not cache_invalid:
+                                previous_wm = self.knowledge.get_world_model(key="latest") if self.knowledge else None
                             wm = b.build_incremental(worktree=worktree, previous_world_model=previous_wm)
                         except Exception:
                             # Fallback to full build if incremental fails
@@ -731,6 +772,39 @@ class ContextPackCompiler:
         out_path = self.artifacts_dir / task.task_id / str(out_name)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(redact_json(pack), indent=2), encoding="utf-8")
+
+        # Blackboard dual-write (best-effort; never fail compilation).
+        if self.blackboard is not None:
+            try:
+                # Keep payload minimal; file remains the source-of-truth.
+                artifact_key = f"{out_name}:{pack_kind}:{verify_profile}:{node.node_id if node else 'task'}"
+                self.blackboard.upsert(
+                    artifact_type=ArtifactType.context_pack,
+                    task_id=task.task_id,
+                    node_id=node.node_id if node else None,
+                    artifact_key=artifact_key,
+                    knowledge_source=KnowledgeSource.executive,
+                    status="complete",
+                    path=str(out_path),
+                    tags=[f"kind:{pack_kind}", f"profile:{verify_profile}"],
+                    searchable_text=str(primary_error or "")[:2000] if primary_error else None,
+                    indexed_fields={
+                        "kind": str(pack_kind),
+                        "verify_profile": str(verify_profile),
+                        "out_name": str(out_name),
+                    },
+                    metadata={
+                        "worktree": worktree_meta,
+                    },
+                    content={
+                        "pack_kind": str(pack_kind),
+                        "verify_profile": str(verify_profile),
+                        "node_id": node.node_id if node else None,
+                        "plan_node_title": (node.title if node else None),
+                    },
+                )
+            except Exception:
+                pass
         
         # Priority 2.1: Cache the compiled context pack
         if self.knowledge is not None and worktree:
@@ -754,5 +828,4 @@ class ContextPackCompiler:
                 pass  # Cache write failure - non-fatal
         
         return out_path
-
 

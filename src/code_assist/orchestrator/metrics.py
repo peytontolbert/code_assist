@@ -6,7 +6,6 @@ This module implements Priority 4.2 (Metrics & Monitoring) from ARCHITECTURAL_IM
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -151,7 +150,6 @@ def get_metrics_collector() -> MetricsCollector:
 # Task and repo metrics computation (existing functionality)
 from code_assist.orchestrator.event_log import SQLiteEventLog
 from code_assist.orchestrator.models import BaseModel
-from typing import Any
 
 
 class TaskMetrics(BaseModel):
@@ -169,8 +167,33 @@ def compute_task_metrics(*, log: SQLiteEventLog, task_id: str) -> TaskMetrics:
     """
     events = log.list_events(task_id=task_id)
     
-    # Count attempts
-    attempts = len([e for e in events if e.type == "REPAIR_ATTEMPT_STARTED"])
+    # Count attempts from VERIFICATION_RUN events (task + node scopes).
+    task_attempt_max = 0
+    node_attempt_max: dict[str, int] = {}
+    for e in events:
+        if e.type != "VERIFICATION_RUN":
+            continue
+        payload = e.payload if isinstance(e.payload, dict) else {}
+        kind = str(payload.get("kind") or "")
+        attempt = payload.get("attempt")
+        try:
+            attempt_i = int(attempt)
+        except Exception:
+            continue
+        if kind == "repair":
+            if attempt_i > task_attempt_max:
+                task_attempt_max = attempt_i
+        elif kind == "node_repair":
+            node_id = str(payload.get("node_id") or "")
+            if node_id:
+                cur = int(node_attempt_max.get(node_id, 0))
+                if attempt_i > cur:
+                    node_attempt_max[node_id] = attempt_i
+
+    attempts = int(task_attempt_max) + sum(int(v) for v in node_attempt_max.values())
+    # Backward compatibility: if no VERIFICATION_RUN attempts were recorded, fall back to REPAIR_ATTEMPT_STARTED count.
+    if attempts == 0:
+        attempts = len([e for e in events if e.type == "REPAIR_ATTEMPT_STARTED"])
     
     # Aggregate gate durations
     gate_durations: dict[str, list[float]] = {}

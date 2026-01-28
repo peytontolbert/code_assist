@@ -98,5 +98,6 @@ def test_ensure_repo_config_uses_packaged_default_when_no_global(tmp_path: Path,
     assert loaded is not None
     # This is the packaged default template value.
     assert float(cfg.daily_budget_usd) == 10.0
-
+    assert isinstance(cfg.path_risk, list)
+    assert len(cfg.path_risk) >= 1
 

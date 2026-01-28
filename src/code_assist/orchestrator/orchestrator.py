@@ -7,6 +7,7 @@ import subprocess
 import time
 import re
 import hashlib
+import concurrent.futures as cf
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -31,8 +32,10 @@ from code_assist.orchestrator.patch_utils import normalize_patch_text, patch_sha
 from code_assist.orchestrator.config import load_config, ensure_repo_config
 from code_assist.orchestrator.cancel import Cancelled, clear_cancel, is_cancelled, request_cancel
 from code_assist.orchestrator.summary import build_task_summary
-from code_assist.orchestrator.metrics import compute_task_metrics, compute_repo_metrics
+from code_assist.orchestrator.metrics import compute_task_metrics
 from code_assist.orchestrator.plan_lint import lint_plan
+from code_assist.orchestrator.plan_contract import parse_plan_nodes, parse_plan_policy
+from code_assist.orchestrator.cognitive_perfection import compute_cpm_v2_report
 from code_assist.orchestrator.oracle_confidence import (
     compute_confidence_score,
     compute_coverage_actual,
@@ -42,7 +45,8 @@ from code_assist.orchestrator.oracle_confidence import (
 from code_assist.orchestrator.oracle_strength import compute_mutation_score_actual, compute_overfit_risk, compute_quality_actual
 from code_assist.orchestrator.voi import compute_candidate_voi
 from code_assist.orchestrator.metrics import get_metrics_collector
-from code_assist.orchestrator.candidate_frontier import CandidateNode, CandidateFrontier, CandidateDAG
+from code_assist.orchestrator.candidate_frontier import CandidateFrontier, CandidateDAG
+from code_assist.orchestrator.discovery_buffer import DiscoveryBuffer, DiscoveryState
 from code_assist.orchestrator.stuckness import (
     AttemptSignals,
     StucknessGovernor,
@@ -61,7 +65,8 @@ from code_assist.orchestrator.node_contract_compiler import (
     derive_task_action_space,
     ActionSpace,
 )
-from code_assist.orchestrator.knowledge import SQLiteKnowledgeStore
+from code_assist.orchestrator.blackboard_store import SQLiteBlackboardStore
+from code_assist.orchestrator.blackboard_models import ArtifactType, KnowledgeSource
 
 
 @dataclass(frozen=True)
@@ -86,14 +91,16 @@ class Orchestrator:
             os.environ["CODE_ASSIST_OPENAI_PRICE_TABLE_JSON"] = json.dumps(self.config.openai.price_table)
         self.log = SQLiteEventLog(self.paths.db_path, jsonl_dir=self.paths.artifacts_dir)
         self.knowledge = SQLiteKnowledgeStore(self.paths.db_path)
+        self.blackboard = SQLiteBlackboardStore(self.paths.db_path)
         self.workspace = WorkspaceManager(self.repo, self.paths.state_dir)
         self.inbox = ProposalInbox(self.paths.inbox_dir)
-        self.verify = VerificationRunner(self.paths.artifacts_dir)
+        self.verify = VerificationRunner(self.paths.artifacts_dir, blackboard=self.blackboard)
         self.context = ContextPackCompiler(
             self.repo,
             self.paths.artifacts_dir,
             self.paths.profiles_dir,
             knowledge=self.knowledge,
+            blackboard=self.blackboard,
             domain_knowledge=self.config.domain_knowledge,
             orchestrator_docs=self.config.orchestrator_docs,
             world_model=self.config.world_model,
@@ -106,9 +113,9 @@ class Orchestrator:
         # Priority 1.1: Global Candidate Frontier (Phase 1: observability)
         self._frontiers: dict[str, CandidateFrontier] = {}  # task_id:node_id -> frontier
         self._candidate_dags: dict[str, CandidateDAG] = {}  # task_id:node_id -> DAG
+        self._discovery_buffers: dict[str, DiscoveryBuffer] = {}  # task_id:node_id -> discovery buffer
         
         # Priority 4.2: Metrics collection
-        from code_assist.orchestrator.metrics import get_metrics_collector
         self.metrics = get_metrics_collector()
 
     # Persisted scheduler cursors (per task, per inbox prefix).
@@ -324,6 +331,11 @@ class Orchestrator:
         self.workspace.ensure_dirs()
         self.log.ensure_schema()
         self.knowledge.ensure_schema()
+        try:
+            self.blackboard.ensure_schema()
+        except Exception:
+            # Blackboard is best-effort; never block task execution.
+            pass
 
         default_profile = self.paths.profiles_dir / "default.json"
         if not default_profile.exists():
@@ -406,11 +418,22 @@ class Orchestrator:
                         "name": "general_strict",
                         "sandbox": {"type": "local"},
                         "gates": [
-                            {"name": "ruff", "cmd": ["ruff", "check", "."], "hard": True, "skip_if_missing": True},
+                            {
+                                "name": "ruff",
+                                "cmd": ["ruff", "check", "."],
+                                "hard": True,
+                                # Avoid blocking on repo-wide pre-existing lint debt when no python files changed.
+                                "only_if_changed_globs": ["**/*.py", "**/*.pyi"],
+                                "skip_if_no_changed_match": True,
+                                "skip_if_missing": True,
+                            },
                             {
                                 "name": "format",
                                 "cmd": ["ruff", "format", "--check", "."],
                                 "hard": True,
+                                # Avoid blocking on repo-wide pre-existing formatting debt when no python files changed.
+                                "only_if_changed_globs": ["**/*.py", "**/*.pyi"],
+                                "skip_if_no_changed_match": True,
                                 "skip_if_missing": True,
                             },
                             {"name": "mypy", "cmd": ["mypy", "."], "hard": False, "skip_if_missing": True},
@@ -564,11 +587,21 @@ class Orchestrator:
                                 "type": "docs_as_tests",
                                 "docs_as_tests": {
                                     "spec_dirs": ["spec"],
-                                    "tags": ["ACCEPTANCE"],
+                                    "tags": ["ACCEPTANCE", "INVARIANT"],
                                     # Docs tasks are allowed to run even when no ACCEPTANCE blocks exist yet.
                                     "missing_policy": "skip",
                                     "language": "python",
                                     "out_dir": ".code_assist/oracle/docs_as_tests/generated",
+                                },
+                                "hard": True,
+                                "timeout_seconds": 900,
+                            },
+                            {
+                                "name": "properties",
+                                "type": "properties",
+                                "properties": {
+                                    "spec_dirs": ["spec"],
+                                    "out_dir": ".code_assist/oracle/properties/generated",
                                 },
                                 "hard": True,
                                 "timeout_seconds": 900,
@@ -623,10 +656,20 @@ class Orchestrator:
                                 "type": "docs_as_tests",
                                 "docs_as_tests": {
                                     "spec_dirs": ["spec"],
-                                    "tags": ["ACCEPTANCE"],
+                                    "tags": ["ACCEPTANCE", "INVARIANT"],
                                     "missing_policy": "fail",
                                     "language": "python",
                                     "out_dir": ".code_assist/oracle/docs_as_tests/generated",
+                                },
+                                "hard": True,
+                                "timeout_seconds": 900,
+                            },
+                            {
+                                "name": "properties",
+                                "type": "properties",
+                                "properties": {
+                                    "spec_dirs": ["spec"],
+                                    "out_dir": ".code_assist/oracle/properties/generated",
                                 },
                                 "hard": True,
                                 "timeout_seconds": 900,
@@ -657,6 +700,66 @@ class Orchestrator:
                 encoding="utf-8",
             )
 
+        # CAAM full-spectrum profile: includes representative gates for G0–G4.
+        # Intended for self-tests and conformance checks; uses safe, repo-agnostic commands.
+        caam_full = self.paths.profiles_dir / "caam_full.json"
+        if not caam_full.exists():
+            caam_full.write_text(
+                json.dumps(
+                    {
+                        "name": "caam_full",
+                        "sandbox": {"type": "local"},
+                        "gates": [
+                            # G0: baseline cmd gates (skipped if tooling missing).
+                            {"name": "ruff", "cmd": ["ruff", "check", "."], "hard": False, "skip_if_missing": True},
+                            {"name": "pytest", "cmd": ["python", "-m", "pytest", "-q"], "hard": False, "skip_if_missing": True},
+                            # G1: docs-as-tests / properties (safe when spec/ missing via skip).
+                            {
+                                "name": "spec_lint",
+                                "type": "spec_lint",
+                                "spec_lint": {"spec_dirs": ["spec"], "missing_policy": "skip", "auto_questions": False, "blocking_questions": False},
+                                "hard": False,
+                                "timeout_seconds": 120,
+                            },
+                            {
+                                "name": "docs_as_tests",
+                                "type": "docs_as_tests",
+                                "docs_as_tests": {"spec_dirs": ["spec"], "tags": ["ACCEPTANCE", "INVARIANT"], "missing_policy": "skip", "language": "python"},
+                                "hard": False,
+                                "timeout_seconds": 900,
+                            },
+                            {
+                                "name": "properties",
+                                "type": "properties",
+                                "properties": {"spec_dirs": ["spec"]},
+                                "hard": False,
+                                "timeout_seconds": 900,
+                            },
+                            # G3: perf gate with a safe, deterministic command.
+                            {
+                                "name": "perf_smoke",
+                                "type": "perf",
+                                "cmd": ["python", "-c", "print('perf_smoke')"],
+                                "perf": {"repetitions": 3, "max_regression_pct": 0.50, "create_baseline_if_missing": True, "baseline_relpath": ".code_assist/perf_baselines"},
+                                "hard": False,
+                                "timeout_seconds": 30,
+                            },
+                            # G4: fuzz gate wrapper with a safe deterministic command.
+                            {
+                                "name": "fuzz_smoke",
+                                "type": "fuzz",
+                                "cmd": ["python", "-c", "import os,sys; sys.exit(0)"],
+                                "fuzz": {"iterations": 3, "stop_on_failure": True},
+                                "hard": False,
+                                "timeout_seconds": 30,
+                            },
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
     def _emit_gate_events(
         self,
         *,
@@ -672,6 +775,12 @@ class Orchestrator:
         Best-effort: never raises.
         """
         try:
+            task_type = "unknown"
+            try:
+                t = self.log.get_task(task_id)
+                task_type = str(getattr(t, "task_type", "") or "unknown")
+            except Exception:
+                task_type = "unknown"
             for gr in verdict.gate_results:
                 self.log.append(
                     Event(
@@ -690,6 +799,12 @@ class Orchestrator:
                         },
                     )
                 )
+                # CAAM L3: track gate pass probabilities (best-effort).
+                try:
+                    if self.knowledge is not None:
+                        self.knowledge.record_gate_result(task_type=task_type, gate_name=str(gr.name), status=str(gr.status))
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -762,6 +877,9 @@ class Orchestrator:
         We intentionally use distinct gate names so we never collide with repo-owned spec gates.
         """
         if contract is None:
+            return profile
+        # Keep no_gates truly gate-free (used for retrieve nodes and tests).
+        if str(getattr(profile, "name", "") or "") == "no_gates":
             return profile
         # Avoid duplicating these gates if this method is called multiple times for the same profile object.
         existing = {str(g.name) for g in list(profile.gates or [])}
@@ -922,6 +1040,43 @@ class Orchestrator:
 
         raise PolicyError("merge_requires_human_approval")
 
+    def _cpm_promotion_block_reason(self, *, report: dict[str, Any]) -> str | None:
+        """
+        CPM-CA v2 promotion thresholds (config-gated).
+        Returns a reason string when promotion should be blocked.
+        """
+        cset = getattr(self.config, "cognitive_perfection", None)
+        if cset is None or not bool(getattr(cset, "enabled", False)):
+            return None
+        cpm = report.get("cpm_v2") if isinstance(report, dict) else None
+        if not isinstance(cpm, dict):
+            return None
+
+        required = int(cpm.get("required_gate_count") or 0)
+        passed = int(cpm.get("passed_gate_count") or 0)
+        if bool(getattr(cset, "require_all_gates", True)):
+            if required == 0 and not bool(getattr(cset, "allow_empty_gates", False)):
+                return "cpm_v2_empty_gates"
+            if required > 0 and passed < required:
+                return "cpm_v2_required_gates_not_passed"
+
+        blast = str(cpm.get("blast_radius") or "")
+        if blast == "R0":
+            threshold = float(getattr(cset, "min_merge_score_r0", 0.0) or 0.0)
+        elif blast == "R1":
+            threshold = float(getattr(cset, "min_merge_score_r1", 0.0) or 0.0)
+        elif blast == "R2":
+            threshold = float(getattr(cset, "min_merge_score_r2", 0.0) or 0.0)
+        elif blast == "R3":
+            threshold = float(getattr(cset, "min_merge_score_r3", 0.0) or 0.0)
+        else:
+            threshold = float(getattr(cset, "min_merge_score_r2", 0.0) or 0.0)
+
+        merge_score = float(cpm.get("merge_score") or 0.0)
+        if merge_score < threshold:
+            return "cpm_v2_merge_score_below_threshold"
+        return None
+
     def _inject_node_contract_gates(self, *, profile: VerifyProfile, contract: NodeContract | None, node_id: str) -> VerifyProfile:
         """
         Node-local contract compiler: inject node-scoped oracle gates that enforce the node contract spec.
@@ -1020,15 +1175,52 @@ class Orchestrator:
             nid = str(node_id or "").strip() or "<unknown>"
             raise PolicyError(f"node_allowed_prefixes_violation:{nid}:touched={bad}:allowed_prefixes={prefixes}")
 
-    def _enforce_docs_only_guardrail(self, *, touched_paths: list[str]) -> None:
+    def _touches_any_prefix(self, *, touched_paths: list[str], prefixes: list[str]) -> bool:
         """
-        Docs-ish objective guardrail:
-        If a patch does not touch `docs/` or `README.md`, reject with a stable, clear policy reason.
+        Returns True if any touched path is under any of the prefixes (or exactly matches a file prefix).
+        Mirrors `_enforce_allowed_prefixes` prefix semantics, but existential instead of universal.
+        """
+        prefs = [str(p).strip().lstrip("/") for p in (prefixes or []) if str(p).strip()]
+        if not prefs:
+            return True
+        for p in [str(x).strip().lstrip("/") for x in (touched_paths or []) if str(x).strip()]:
+            for pref in prefs:
+                if pref.endswith("/"):
+                    if p.startswith(pref):
+                        return True
+                else:
+                    if p == pref or p.startswith(pref + "/"):
+                        return True
+        return False
+
+    def _enforce_must_touch_any_of(self, *, touched_paths: list[str], required_prefixes: list[str], message: str) -> None:
+        """
+        Action-space constraint: patch must touch at least one of the required prefixes.
+        This is data-driven via `ActionSpace.must_touch_any_of` (ASI: contract compiler emits constraints).
         """
         touched = [str(x) for x in (touched_paths or [])]
-        docs_touched = any(p == "README.md" or p.startswith("docs/") for p in touched)
-        if not docs_touched:
-            raise PolicyError(f"Docs objective requires touching docs/ or README.md; touched={touched!r}")
+        req = [str(p).strip() for p in (required_prefixes or []) if str(p).strip()]
+        if not req:
+            return
+        if not self._touches_any_prefix(touched_paths=touched, prefixes=req):
+            base = str(message or "").strip() or "action_space_must_touch_any_of_violation"
+            # Preserve stable prefix for tests/UX; include touched list for debugging.
+            if "touched=" in base:
+                raise PolicyError(base)
+            raise PolicyError(f"{base}; touched={touched!r}")
+
+    def _enforce_docsish_guardrail(self, *, objective: str, touched_paths: list[str]) -> None:
+        """
+        Docs-ish objectives must touch docs/ or README.md.
+        This is enforced regardless of node contracts to keep behavior stable.
+        """
+        if not self._objective_is_docsish(objective or ""):
+            return
+        self._enforce_must_touch_any_of(
+            touched_paths=list(touched_paths or []),
+            required_prefixes=["docs/", "README.md"],
+            message="Docs objective requires touching docs/ or README.md",
+        )
 
     def _maybe_compile_objective_contract(
         self,
@@ -1284,8 +1476,11 @@ class Orchestrator:
         params["hf_local_files_only"] = "true" if cfg.hf_local.local_files_only else "false"
         if cfg.hf_local.device:
             params["hf_device"] = cfg.hf_local.device
+        params["hf_require_cuda"] = "true" if cfg.hf_local.require_cuda else "false"
         params["hf_max_new_tokens"] = str(cfg.hf_local.max_new_tokens)
         params["hf_temperature"] = str(cfg.hf_local.temperature)
+        params["hf_context_chunk_chars"] = str(cfg.hf_local.context_chunk_chars)
+        params["hf_context_chunk_tokens"] = str(cfg.hf_local.context_chunk_tokens)
         return params
 
     def _recent_task_messages(self, task_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
@@ -1520,7 +1715,7 @@ class Orchestrator:
                 "enabled": True,
                 "stable_passes": int(stable_passes),
                 "stable_passes_before_soak": int(getattr(lset, "stable_passes_before_soak", 1) or 1),
-                "oracle_coverage_budget": cov_budget,
+                "oracle_coverage": cov_budget,
                 "oracle_confidence_minimum_required": float(conf_min),
                 "last_failed_gates": sorted(last_failed_gates),
                 "gate_stats": gate_stats,
@@ -1584,6 +1779,10 @@ class Orchestrator:
         run_key: str,
         verdict: Verdict,
         node_id: str | None = None,
+        profile: VerifyProfile | None = None,
+        task: Task | None = None,
+        touched_paths: list[str] | None = None,
+        risk_tier: str | None = None,
     ) -> tuple[Verdict, dict[str, Any]]:
         """
         Compute confidence + coverage, persist into verdict artifacts, and enforce policy.
@@ -1596,7 +1795,12 @@ class Orchestrator:
         confidence_enabled = bool(getattr(cset, "enabled", True) if cset is not None else True)
         coverage_enabled = bool(getattr(covset, "enabled", True) if covset is not None else True)
 
-        coverage = compute_coverage_actual(artifacts_dir=self.paths.artifacts_dir, task_id=task_id, run_key=run_key)
+        coverage = compute_coverage_actual(
+            artifacts_dir=self.paths.artifacts_dir,
+            task_id=task_id,
+            run_key=run_key,
+            critical_module_globs=(list(getattr(covset, "critical_module_globs", []) or []) if covset is not None else None),
+        )
         opi = compute_operational_invariants_actual(artifacts_dir=self.paths.artifacts_dir, task_id=task_id, run_key=run_key)
         unanswered = len(self._pending_blocking_oracle_questions(task_id))
         flakey = self._compute_flakey_gates(task_id)
@@ -1608,8 +1812,51 @@ class Orchestrator:
             operational_invariants=opi,
         )
 
+        # Only enforce oracle coverage when oracle-style gates actually ran in this verification.
+        oracle_gate_names = {
+            "docs_as_tests",
+            "properties",
+            "golden_traces",
+            "differential_traces",
+            "fuzz",
+            "metamorphic",
+        }
+        oracle_gates_ran = False
+        try:
+            oracle_gates_ran = any(gr.name in oracle_gate_names for gr in (verdict.gate_results or []))
+        except Exception:
+            oracle_gates_ran = False
+        # If the repo config was auto-seeded from defaults, do not enforce coverage without oracle gates.
+        # If a repo explicitly provided config (no seeded marker), allow enforcement even without oracle gates.
+        try:
+            seeded_marker = self.paths.state_dir / "config.seeded"
+            config_seeded_default = bool(seeded_marker.exists())
+        except Exception:
+            config_seeded_default = False
+        enforce_without_oracles = False
+        if not config_seeded_default and (len(oracle_gate_names) > 0):
+            # Only enforce without oracle gates if the repo config explicitly set oracle_coverage.
+            try:
+                cfg_path = self.config_path
+                raw = None
+                if cfg_path is not None and Path(cfg_path).exists():
+                    if str(cfg_path).lower().endswith((".yml", ".yaml")):
+                        try:
+                            import yaml as _yaml  # type: ignore
+                        except Exception:
+                            _yaml = None
+                        if _yaml is not None:
+                            raw = _yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
+                    else:
+                        raw = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and "oracle_coverage" in raw:
+                    enforce_without_oracles = True
+            except Exception:
+                enforce_without_oracles = False
+
         cov_fail: list[str] = []
-        if coverage_enabled and covset is not None:
+        cov_threshold_unavailable = False
+        if coverage_enabled and covset is not None and (oracle_gates_ran or enforce_without_oracles):
             if coverage.acceptance_blocks < int(getattr(covset, "min_acceptance_blocks", 0) or 0):
                 cov_fail.append("min_acceptance_blocks")
             if coverage.invariant_blocks < int(getattr(covset, "min_invariant_blocks", 0) or 0):
@@ -1620,6 +1867,22 @@ class Orchestrator:
                 cov_fail.append("min_differential_cases")
             if coverage.fuzz_iterations < int(getattr(covset, "min_fuzz_iterations", 0) or 0):
                 cov_fail.append("min_fuzz_iterations")
+            # Optional code coverage threshold (line coverage) when available.
+            thr = getattr(covset, "coverage_threshold", None)
+            if thr is not None:
+                try:
+                    thr_f = float(thr)
+                except Exception:
+                    thr_f = None
+                if thr_f is not None:
+                    critical_globs = list(getattr(covset, "critical_module_globs", []) or [])
+                    metric = coverage.critical_line_coverage if critical_globs else coverage.line_coverage
+                    if metric is None:
+                        # Best-effort only: do not fail when a repo doesn't produce coverage artifacts,
+                        # but surface the missing signal so users can wire coverage tooling.
+                        cov_threshold_unavailable = True
+                    elif float(metric) < float(thr_f):
+                        cov_fail.append("coverage_threshold")
 
         report: dict[str, Any] = {
             "confidence_enabled": confidence_enabled,
@@ -1627,17 +1890,35 @@ class Orchestrator:
             "confidence_reasons": list(reasons),
             "confidence_unknowns_count": int(unknowns),
             "confidence_minimum_required": float(min_required),
-            "coverage_enabled": coverage_enabled,
+            "coverage_enabled": coverage_enabled and (oracle_gates_ran or enforce_without_oracles),
             "coverage_budget": covset.model_dump(mode="json") if covset is not None else None,
             "coverage_actual": coverage.model_dump(),
             "coverage_pass": len(cov_fail) == 0,
             "coverage_fail_reasons": list(cov_fail),
+            "coverage_threshold_unavailable": bool(cov_threshold_unavailable),
             "unanswered_blocking_questions": int(unanswered),
             "flakey_gates": int(flakey),
             "operational_invariants_actual": opi.model_dump(),
             "run_key": run_key,
             "node_id": node_id,
         }
+
+        # Cognitive perfection (CPM-CA v2) summary: gates, deficits, merge score.
+        try:
+            path_hits: list[dict[str, Any]] | None = None
+            if touched_paths:
+                _pen, path_hits = self._path_risk_penalty(touched_paths=list(touched_paths or []))
+            report["cpm_v2"] = compute_cpm_v2_report(
+                verdict=verdict,
+                report=report,
+                profile=profile,
+                task=task,
+                touched_paths=touched_paths,
+                path_risk_hits=path_hits,
+                risk_tier=risk_tier,
+            )
+        except Exception:
+            pass
 
         # Oracle strength (A1/A5): incorporate additional strength metrics when available.
         try:
@@ -1700,6 +1981,7 @@ class Orchestrator:
                             "coverage_actual": report["coverage_actual"],
                             "coverage_pass": report["coverage_pass"],
                             "coverage_fail_reasons": report["coverage_fail_reasons"],
+                            "coverage_threshold_unavailable": report.get("coverage_threshold_unavailable"),
                             "operational_invariants_actual": report["operational_invariants_actual"],
                             # strength (optional)
                             "strength_enabled": report.get("strength_enabled"),
@@ -1709,6 +1991,7 @@ class Orchestrator:
                             "overfit_reasons": report.get("overfit_reasons"),
                             "strength_pass": report.get("strength_pass"),
                             "strength_fail_reasons": report.get("strength_fail_reasons"),
+                            "cpm_v2": report.get("cpm_v2"),
                         }
                     )
                     vp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1717,7 +2000,7 @@ class Orchestrator:
 
         # Enforce only when verdict is PASS (block promotion/finish).
         if verdict.status == "PASS":
-            if coverage_enabled and cov_fail:
+            if coverage_enabled and (oracle_gates_ran or enforce_without_oracles) and cov_fail:
                 self.log.append(
                     Event(
                         task_id=task_id,
@@ -1730,7 +2013,7 @@ class Orchestrator:
                         task_id=task_id,
                         status="FAIL",
                         setup_results=verdict.setup_results,
-                        failed_gates=list(verdict.failed_gates) + ["oracle_coverage_budget"],
+                        failed_gates=list(verdict.failed_gates) + ["oracle_coverage"],
                         gate_results=verdict.gate_results,
                         primary_error="Oracle coverage budget not met.",
                         log_refs=verdict.log_refs,
@@ -1864,7 +2147,7 @@ class Orchestrator:
         for nm in preferred:
             if nm not in {"openai_compat"}:
                 return nm
-        return "mock"
+        return "hf_local"
 
     def _resolve_agent_name(self, requested: str | None) -> str | None:
         """
@@ -2216,6 +2499,190 @@ class Orchestrator:
             merged.flake = base.flake
         except Exception:
             pass
+
+    def _path_risk_penalty(self, *, touched_paths: list[str]) -> tuple[float, list[dict[str, Any]]]:
+        """
+        Compute cumulative risk penalty from configured path risk rules.
+        """
+        try:
+            rules = list(getattr(self.config, "path_risk", []) or [])
+        except Exception:
+            rules = []
+        if not rules or not touched_paths:
+            return 0.0, []
+        import fnmatch
+
+        hits: list[dict[str, Any]] = []
+        total = 0.0
+        for r in rules:
+            glob = str(getattr(r, "glob", "") or "")
+            if not glob:
+                continue
+            pen = float(getattr(r, "penalty", 0.0) or 0.0)
+            matched = [p for p in touched_paths if fnmatch.fnmatch(p, glob)]
+            if not matched:
+                continue
+            total += pen
+            hits.append({"glob": glob, "penalty": pen, "matched": matched})
+        return total, hits
+
+    def _compute_discovery_reward(
+        self,
+        *,
+        verdict: Verdict,
+        baseline_report: dict[str, Any] | None = None,
+        repair_report: dict[str, Any] | None = None,
+        risk_tier: str | None = None,
+        baseline_failed_gates: int | None = None,
+        repair_failed_gates: int | None = None,
+        touched_paths: list[str] | None = None,
+        loc_delta: int | None = None,
+        evidence_patch: bool | None = None,
+        policy_risk_penalty: float | None = None,
+        verify_duration_ms: int | None = None,
+        lint_pass: bool | None = None,
+        format_pass: bool | None = None,
+        path_risk_penalty: float | None = None,
+    ) -> tuple[float, dict[str, Any]]:
+        """
+        Compute a bounded reward signal for discovery buffer updates.
+        This is purely test-time shaping (no weight updates).
+        """
+        # Weights (env-tunable).
+        def _fenv(name: str, default: float) -> float:
+            try:
+                return float(os.environ.get(name) or default)
+            except Exception:
+                return float(default)
+
+        w_pass = _fenv("CODE_ASSIST_DISCOVERY_W_PASS", 1.0)
+        w_conf = _fenv("CODE_ASSIST_DISCOVERY_W_CONF", 0.3)
+        w_cov = _fenv("CODE_ASSIST_DISCOVERY_W_COV", 0.1)
+        w_fail_gate = _fenv("CODE_ASSIST_DISCOVERY_W_FAIL_GATE", 0.05)
+        w_flake = _fenv("CODE_ASSIST_DISCOVERY_W_FLAKE", 0.05)
+        w_risk_high = _fenv("CODE_ASSIST_DISCOVERY_W_RISK_HIGH", 0.2)
+        w_risk_critical = _fenv("CODE_ASSIST_DISCOVERY_W_RISK_CRITICAL", 0.4)
+        w_overfit = _fenv("CODE_ASSIST_DISCOVERY_W_OVERFIT", 0.3)
+        w_mut = _fenv("CODE_ASSIST_DISCOVERY_W_MUTATION", 0.2)
+        w_trivial = _fenv("CODE_ASSIST_DISCOVERY_W_TRIVIAL", 0.2)
+        w_gate_delta = _fenv("CODE_ASSIST_DISCOVERY_W_GATE_DELTA", 0.05)
+        w_strength_pass = _fenv("CODE_ASSIST_DISCOVERY_W_STRENGTH_PASS", 0.2)
+        w_coverage_pass = _fenv("CODE_ASSIST_DISCOVERY_W_COVERAGE_PASS", 0.1)
+        w_loc = _fenv("CODE_ASSIST_DISCOVERY_W_LOC", 0.001)
+        w_touch = _fenv("CODE_ASSIST_DISCOVERY_W_TOUCH", 0.01)
+        w_evidence = _fenv("CODE_ASSIST_DISCOVERY_W_EVIDENCE", 0.1)
+        w_time = _fenv("CODE_ASSIST_DISCOVERY_W_TIME", 0.0001)
+        w_lint = _fenv("CODE_ASSIST_DISCOVERY_W_LINT", 0.1)
+        w_format = _fenv("CODE_ASSIST_DISCOVERY_W_FORMAT", 0.05)
+        r_min = _fenv("CODE_ASSIST_DISCOVERY_MIN", 0.0)
+        r_max = _fenv("CODE_ASSIST_DISCOVERY_MAX", 2.0)
+
+        pass_bonus = w_pass if verdict.status == "PASS" else 0.0
+        failed_gates = len(list(verdict.failed_gates or []))
+        gate_penalty = min(0.5, float(failed_gates) * w_fail_gate)
+
+        conf = 0.0
+        flake = 0.0
+        cov_term = 0.0
+        overfit = 0.0
+        mut_score = 0.0
+        trivial_ratio = 0.0
+        strength_pass = False
+        coverage_pass = False
+        if isinstance(repair_report, dict):
+            conf = float(repair_report.get("confidence_score") or 0.0)
+            flake = float(repair_report.get("flakey_gates") or 0.0)
+            cov0 = (baseline_report or {}).get("coverage_actual") if isinstance(baseline_report, dict) else None
+            cov1 = repair_report.get("coverage_actual")
+            cov_delta_sum = 0.0
+            if isinstance(cov0, dict) and isinstance(cov1, dict):
+                for k, v1 in cov1.items():
+                    v0 = cov0.get(k)
+                    if isinstance(v0, (int, float)) and isinstance(v1, (int, float)):
+                        cov_delta_sum += max(0.0, float(v1) - float(v0))
+            cov_term = min(0.5, cov_delta_sum * w_cov)
+            overfit = float(repair_report.get("overfit_risk") or 0.0)
+            mut = repair_report.get("mutation_actual") or {}
+            if isinstance(mut, dict):
+                mut_score = float(mut.get("score") or 0.0)
+            qual = repair_report.get("quality_actual") or {}
+            if isinstance(qual, dict):
+                trivial_ratio = float(qual.get("trivial_assert_ratio") or 0.0)
+            strength_pass = bool(repair_report.get("strength_pass")) if "strength_pass" in repair_report else False
+            coverage_pass = bool(repair_report.get("coverage_pass")) if "coverage_pass" in repair_report else False
+
+        risk_pen = 0.0
+        if (risk_tier or "").lower() == "high":
+            risk_pen = w_risk_high
+        elif (risk_tier or "").lower() == "critical":
+            risk_pen = w_risk_critical
+
+        gate_delta = 0.0
+        if baseline_failed_gates is not None and repair_failed_gates is not None:
+            gate_delta = float(max(0, int(baseline_failed_gates) - int(repair_failed_gates)))
+
+        loc_pen = 0.0
+        if loc_delta is not None:
+            loc_pen = max(0.0, float(loc_delta)) * w_loc
+        touch_pen = 0.0
+        if touched_paths is not None:
+            touch_pen = max(0.0, float(len(touched_paths))) * w_touch
+        evidence_bonus = w_evidence if bool(evidence_patch) else 0.0
+        time_pen = 0.0
+        if verify_duration_ms is not None:
+            time_pen = max(0.0, float(verify_duration_ms)) * w_time
+        lint_bonus = w_lint if bool(lint_pass) else 0.0
+        format_bonus = w_format if bool(format_pass) else 0.0
+        policy_pen = float(policy_risk_penalty or 0.0)
+        path_pen = float(path_risk_penalty or 0.0)
+
+        reward = (
+            pass_bonus
+            + (w_conf * conf)
+            + cov_term
+            - gate_penalty
+            - (w_flake * flake)
+            - (w_overfit * overfit)
+            + (w_mut * mut_score)
+            - (w_trivial * trivial_ratio)
+            - risk_pen
+            + (w_gate_delta * gate_delta)
+            + (w_strength_pass if strength_pass else 0.0)
+            + (w_coverage_pass if coverage_pass else 0.0)
+            + evidence_bonus
+            - loc_pen
+            - touch_pen
+            - time_pen
+            - policy_pen
+            - path_pen
+            + lint_bonus
+            + format_bonus
+        )
+        reward = max(r_min, min(r_max, reward))
+        return reward, {
+            "pass_bonus": pass_bonus,
+            "confidence": conf,
+            "coverage_term": cov_term,
+            "failed_gates": failed_gates,
+            "gate_delta": gate_delta,
+            "flake": flake,
+            "overfit_risk": overfit,
+            "mutation_score": mut_score,
+            "trivial_assert_ratio": trivial_ratio,
+            "strength_pass": strength_pass,
+            "coverage_pass": coverage_pass,
+            "loc_penalty": loc_pen,
+            "touch_penalty": touch_pen,
+            "evidence_bonus": evidence_bonus,
+            "time_penalty": time_pen,
+            "policy_penalty": policy_pen,
+            "path_penalty": path_pen,
+            "lint_bonus": lint_bonus,
+            "format_bonus": format_bonus,
+            "risk_tier": risk_tier,
+            "risk_penalty": risk_pen,
+            "reward": reward,
+        }
         return merged
 
     def _ensure_dependency_audit_gate(self, *, profile: VerifyProfile, hard: bool = False) -> VerifyProfile:
@@ -2537,7 +3004,17 @@ class Orchestrator:
             elif node_allowed_prefixes is None:
                 # Task-level evaluation path (no node context): derive task action space from objective.
                 # This ensures docs-ish constraints are applied consistently even outside DAG nodes.
-                effective_action_space = derive_task_action_space(task_objective=task.objective or "")
+                obj_contract = (worktree / "spec" / "objective_contract.md").resolve()
+                obj_text = ""
+                if obj_contract.exists():
+                    try:
+                        obj_text = obj_contract.read_text(encoding="utf-8")
+                    except Exception:
+                        obj_text = ""
+                effective_action_space = derive_task_action_space(
+                    task_objective=task.objective or "",
+                    contract_text=obj_text,
+                )
             
             if effective_action_space:
                 
@@ -2548,9 +3025,11 @@ class Orchestrator:
                         f"Reason: {effective_action_space.derivation_reason}"
                     )
                 
-                # Docs-only guardrail (stable error reason before generic policy).
-                if str(effective_action_space.kind or "") == "docs_only":
-                    self._enforce_docs_only_guardrail(touched_paths=list(touched))
+                # Enforce "must touch" constraint before generic policy (stable reason).
+                req = list(getattr(effective_action_space, "must_touch_any_of", []) or [])
+                if req:
+                    msg = str(getattr(effective_action_space, "must_touch_message", "") or "").strip()
+                    self._enforce_must_touch_any_of(touched_paths=list(touched), required_prefixes=req, message=msg)
 
                 # Enforce allowed_prefixes constraint (strict: all touched paths must be under prefixes).
                 if effective_action_space.allowed_prefixes:
@@ -2566,6 +3045,9 @@ class Orchestrator:
                     touched_paths=list(touched),
                     node_id=node_id,
                 )
+
+            # Always enforce docs-ish guardrail at evaluation time.
+            self._enforce_docsish_guardrail(objective=task.objective or "", touched_paths=list(touched))
 
             # Stuckness guardrails (same behavior as the execution path).
             if bool(stuck) and bool(require_evidence_patch) and not is_evidence_patch(list(touched)):
@@ -2744,11 +3226,61 @@ class Orchestrator:
                     if signals is not None:
                         merged["signals"] = signals
                     out.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
+                    # Blackboard dual-write (best-effort).
+                    try:
+                        self.blackboard.upsert(
+                            artifact_type=ArtifactType.decision_record,
+                            task_id=str(task_id),
+                            node_id=str(node_id) if node_id is not None else None,
+                            artifact_key=f"attempt-{attempt:04d}",
+                            knowledge_source=KnowledgeSource.executive,
+                            status="complete",
+                            path=str(out),
+                            tags=["decision_record"],
+                            indexed_fields={
+                                "attempt": int(attempt),
+                                "selected_proposal_key": str(selected_proposal_key) if selected_proposal_key else None,
+                                "baseline_status": str(baseline_status) if baseline_status is not None else None,
+                            },
+                            content={
+                                "attempt": int(attempt),
+                                "node_id": node_id,
+                                "context_pack": context_pack,
+                                "selected": {"proposal_key": selected_proposal_key, "reason": selected_reason},
+                            },
+                        )
+                    except Exception:
+                        pass
                     return out
         except Exception:
             pass
 
         out.write_text(json.dumps(base_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+        # Blackboard dual-write (best-effort).
+        try:
+            self.blackboard.upsert(
+                artifact_type=ArtifactType.decision_record,
+                task_id=str(task_id),
+                node_id=str(node_id) if node_id is not None else None,
+                artifact_key=f"attempt-{attempt:04d}",
+                knowledge_source=KnowledgeSource.executive,
+                status="complete",
+                path=str(out),
+                tags=["decision_record"],
+                indexed_fields={
+                    "attempt": int(attempt),
+                    "selected_proposal_key": str(selected_proposal_key) if selected_proposal_key else None,
+                    "baseline_status": str(baseline_status) if baseline_status is not None else None,
+                },
+                content={
+                    "attempt": int(attempt),
+                    "node_id": node_id,
+                    "context_pack": context_pack,
+                    "selected": {"proposal_key": selected_proposal_key, "reason": selected_reason},
+                },
+            )
+        except Exception:
+            pass
         return out
 
     def _write_node_spec_artifact(self, *, task: Task, node: PlanNode) -> Path:
@@ -2824,6 +3356,38 @@ class Orchestrator:
                 kind = "fail"
             # Also emit a stable branch for automation (requested: learn_on_pass/fail).
             self._write_artifact_json(task_id=task_id, relpath=f"learn_on_{kind}.json", obj=bundle)
+
+            # CAAM L3: mine a playbook on PASS (best-effort; never blocks).
+            if verdict_status == "PASS" and self.knowledge is not None:
+                try:
+                    from code_assist.orchestrator.meta_playbooks import mine_playbook_from_task, store_mined_playbook
+
+                    t = self.log.get_task(task_id)
+                    tt = str(getattr(t, "task_type", "") or "unknown")
+                    mined = mine_playbook_from_task(
+                        artifacts_dir=self.paths.artifacts_dir,
+                        task_id=task_id,
+                        task_type=tt,
+                        log=self.log,
+                    )
+                    if mined is not None:
+                        store_mined_playbook(knowledge=self.knowledge, mined=mined)
+                        try:
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="PLAYBOOK_MINED",
+                                    payload={
+                                        "playbook_id": mined.playbook_id,
+                                        "task_type": mined.task_type,
+                                        "failure_sig": mined.failure_sig,
+                                    },
+                                )
+                            )
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
             return p
         except Exception:
             return None
@@ -2874,7 +3438,7 @@ class Orchestrator:
         self,
         *,
         task_id: str,
-        planner: str = "mock_planner",
+        planner: str = "hf_local_planner",
         planner_params: Optional[dict[str, str]] = None,
         verify_profile: str = "default",
         max_repairs: int = 5,
@@ -2890,6 +3454,133 @@ class Orchestrator:
                 raise KeyError(f"Unknown task_id: {task_id}")
             if self.get_plan(task_id=task_id) is not None and not overwrite:
                 return self.get_plan(task_id=task_id)  # type: ignore[return-value]
+
+            # Contract-driven plans: if the objective contract defines a plan, use it.
+            objective_contract_text = ""
+            objective_contract = (self.repo / "spec" / "objective_contract.md").resolve()
+            if objective_contract.exists():
+                try:
+                    objective_contract_text = objective_contract.read_text(encoding="utf-8")
+                except Exception:
+                    objective_contract_text = ""
+            policy = parse_plan_policy(objective_contract_text) or {}
+            plan_nodes = parse_plan_nodes(objective_contract_text)
+            if plan_nodes:
+                nodes: list[PlanNode] = []
+                for node_id, obj in plan_nodes:
+                    title = str(obj.get("title") or node_id).strip() or node_id
+                    objective = str(obj.get("objective") or "").strip()
+                    depends_on = list(obj.get("depends_on") or [])
+                    verify = str(obj.get("verify_profile") or verify_profile).strip() or verify_profile
+                    acceptance = list(obj.get("acceptance_criteria") or [])
+                    if not acceptance:
+                        acceptance = ["All verification gates pass for the chosen verify_profile."]
+                    budget = dict(obj.get("budget") or {})
+                    if "max_repairs" not in budget:
+                        budget["max_repairs"] = int(max_repairs)
+                    if "candidates_per_attempt" not in budget:
+                        budget["candidates_per_attempt"] = 1
+                    if "agent" not in budget:
+                        budget["agent"] = None
+                    if "agent_params" not in budget:
+                        budget["agent_params"] = {}
+                    nodes.append(
+                        PlanNode(
+                            node_id=node_id,
+                            title=title,
+                            objective=objective,
+                            depends_on=depends_on,
+                            verify_profile=verify,
+                            acceptance_criteria=acceptance,
+                            budget=budget,
+                        )
+                    )
+                plan = TaskPlan(task_id=task_id, nodes=nodes, notes=["Contract-driven plan from objective contract."])
+                res = lint_plan(task=task, plan=plan, profiles_dir=self.paths.profiles_dir, policy=policy)
+                self._write_artifact_json(task_id=task_id, relpath="plan_candidates/contract.json", obj=plan.model_dump(mode="json"))
+                self._write_artifact_json(task_id=task_id, relpath="plan_lint/contract.json", obj=res.model_dump())
+                self.log.append(
+                    Event(
+                        task_id=task_id,
+                        type="PLAN_CONTRACT_PROPOSED",
+                        payload={"ok": bool(res.ok), "policy": policy},
+                    )
+                )
+                if res.ok:
+                    self.set_plan(task_id=task_id, plan=plan)
+                    return plan
+
+            # Deterministic CAAM template planning is opt-in via planner="template_planner",
+            # AND can be hard-disabled via env for tests/experiments.
+            #
+            # This ensures plan_task() can still exercise planner retry loops and artifact emission
+            # when an explicit non-template planner is requested (tests depend on this behavior).
+            tpl_requested = (str(planner or "").strip() == "template_planner")
+            tpl_env_enabled = True
+            try:
+                tpl_env_enabled = bool(int((os.environ.get("CODE_ASSIST_TEMPLATE_PLANNER_ENABLED") or "1").strip() or "1"))
+            except Exception:
+                tpl_env_enabled = True
+            tpl_enabled = bool(tpl_requested and tpl_env_enabled)
+            template_plan: TaskPlan | None = None
+            template_lint: Any | None = None
+            if tpl_enabled:
+                try:
+                    from code_assist.orchestrator.template_selector import build_template_plan
+                    from code_assist.orchestrator.deficit_resolution import expand_plan_for_deficits
+                    from code_assist.orchestrator.bdi_state import load_bdi_state, save_bdi_state
+
+                    sel, tpl = build_template_plan(task=task, verify_profile=verify_profile, max_repairs=max_repairs)
+                    plan = tpl.plan
+                    # Best-effort: expand plan when planning-time deficits indicate missing evidence classes.
+                    plan2, expand_reasons = expand_plan_for_deficits(
+                        task=task,
+                        plan=plan,
+                        deficits=list(sel.deficits),
+                        max_repairs=max_repairs,
+                    )
+                    plan = plan2
+
+                    res = lint_plan(task=task, plan=plan, profiles_dir=self.paths.profiles_dir, policy=policy)
+                    self._write_artifact_json(
+                        task_id=task_id,
+                        relpath="plan_candidates/template.json",
+                        obj=plan.model_dump(mode="json"),
+                    )
+                    self._write_artifact_json(task_id=task_id, relpath="plan_lint/template.json", obj=res.model_dump())
+                    self.log.append(
+                        Event(
+                            task_id=task_id,
+                            type="PLAN_TEMPLATE_PROPOSED",
+                            payload={
+                                "ok": bool(res.ok),
+                                "template_id": str(sel.template_id),
+                                "reasons": list(sel.reasons),
+                                "deficits": list(sel.deficits),
+                                "expanded": bool(expand_reasons),
+                                "expand_reasons": list(expand_reasons),
+                            },
+                        )
+                    )
+                    if res.ok:
+                        self.set_plan(task_id=task_id, plan=plan)
+                        template_plan = plan
+                        template_lint = res
+                        # Record minimal BDI state: beliefs=deficits, intentions=plan node ids.
+                        try:
+                            bdi = load_bdi_state(log=self.log, task_id=task_id)
+                            bdi.beliefs.update({"deficits": list(sel.deficits), "template_id": str(sel.template_id)})
+                            bdi.desires = [str(task.objective or "")]
+                            bdi.intentions = {
+                                "plan_node_ids": [n.node_id for n in plan.nodes],
+                                "template_id": str(sel.template_id),
+                            }
+                            save_bdi_state(log=self.log, task_id=task_id, state=bdi)
+                        except Exception:
+                            pass
+                except Exception:
+                    # Best-effort only: if template planning fails, fall back to configured planners.
+                    tpl_enabled = False
 
             # Compile a deterministic planning context pack so planner output is grounded in repo shape/docs.
             planning_context_path = self.context.compile(
@@ -2908,6 +3599,15 @@ class Orchestrator:
                     payload={"artifact_path": str(planning_context_path), "planner": planner, "verify_profile": verify_profile},
                 )
             )
+
+            # If the caller explicitly requested the deterministic template planner, return the
+            # template plan after writing the standard plan_lint.json artifact for consistency.
+            if tpl_enabled and template_plan is not None and template_lint is not None:
+                try:
+                    self._write_artifact_json(task_id=task_id, relpath="plan_lint.json", obj=template_lint.model_dump())
+                except Exception:
+                    pass
+                return template_plan
 
             # Optional: planning-time search phase (planner proposes patterns; orchestrator executes deterministically).
             planner_search_obj: dict[str, Any] | None = None
@@ -2979,10 +3679,105 @@ class Orchestrator:
                         )
                     )
 
-            # Bounded plan-repair loop: if PlanLint fails, retry planner with feedback.
-            max_retries = 2
+            # Optional: parallel planner candidates (ASI-style: search over plans, then verify).
             last_res = None
             last_plan = None
+            par_cfg = getattr(self.config, "planning_parallel", None)
+            parallel_enabled = bool(par_cfg and getattr(par_cfg, "enabled", False))
+            if parallel_enabled:
+                planner_list = []
+                if planner:
+                    planner_list.append(str(planner).strip())
+                for nm in list(getattr(par_cfg, "planners", []) or []):
+                    s = str(nm).strip()
+                    if s and s not in planner_list:
+                        planner_list.append(s)
+                planner_list = [p for p in planner_list if p]
+
+                if planner_list:
+                    max_workers = int(getattr(par_cfg, "max_workers", 3))
+                    max_workers = max(1, min(max_workers, len(planner_list)))
+
+                    def _run_planner(name: str) -> tuple[str, TaskPlan]:
+                        params = dict(self._agent_base_params())
+                        params.update(planner_params or {})
+                        agent = self.planner_registry.create(name, params)
+                        generated = agent.propose_plan(
+                            task_id=task_id,
+                            repo_root=self.repo,
+                            objective=task.objective,
+                            task_type=task.task_type,
+                            verify_profile=verify_profile,
+                            max_repairs=max_repairs,
+                            planning_context_pack_path=planning_context_path,
+                        )
+                        plan = generated.plan
+                        plan.task_id = task_id
+                        return name, plan
+
+                    futures: list[tuple[str, cf.Future]] = []
+                    with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                        for nm in planner_list:
+                            futures.append((nm, ex.submit(_run_planner, nm)))
+
+                        plans: list[tuple[str, TaskPlan]] = []
+                        for nm, fut in futures:
+                            try:
+                                name, plan = fut.result()
+                                plans.append((name, plan))
+                            except Exception as e:
+                                self.log.append(Event(task_id=task_id, type="PLAN_PARALLEL_ERROR", payload={"planner": nm, "error": str(e)}))
+
+                    if plans:
+                        scored: list[tuple[tuple[int, int, int, int, str], str, TaskPlan, Any]] = []
+                        for name, plan in plans:
+                            safe_name = safe_key(name)
+                            self._write_artifact_json(
+                                task_id=task_id,
+                                relpath=f"plan_candidates/parallel-{safe_name}.json",
+                                obj=plan.model_dump(mode="json"),
+                            )
+                            res = lint_plan(task=task, plan=plan, profiles_dir=self.paths.profiles_dir, policy=policy)
+                            p_lint = self._write_artifact_json(
+                                task_id=task_id,
+                                relpath=f"plan_lint/parallel-{safe_name}.json",
+                                obj=res.model_dump(),
+                            )
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="PLAN_PARALLEL_CANDIDATE",
+                                    payload={"planner": name, "ok": bool(res.ok), "lint_artifact_path": str(p_lint)},
+                                )
+                            )
+                            # Score: ok first, then errors, warnings, node count, planner name (deterministic).
+                            score = (
+                                0 if res.ok else 1,
+                                len(res.errors),
+                                len(res.warnings),
+                                len(plan.nodes),
+                                name,
+                            )
+                            scored.append((score, name, plan, res))
+
+                        scored.sort(key=lambda x: x[0])
+                        best_score, best_name, best_plan, best_res = scored[0]
+                        self.log.append(
+                            Event(
+                                task_id=task_id,
+                                type="PLAN_PARALLEL_SELECTED",
+                                payload={"planner": best_name, "ok": bool(best_res.ok), "score": list(best_score)},
+                            )
+                        )
+                        if best_res.ok:
+                            self.set_plan(task_id=task_id, plan=best_plan)
+                            return best_plan
+                        # Seed the repair loop with the best parallel candidate's lint feedback.
+                        last_res = best_res
+                        last_plan = best_plan
+
+            # Bounded plan-repair loop: if PlanLint fails, retry planner with feedback.
+            max_retries = 2
             for attempt in range(1, max_retries + 2):  # attempt 1 + retries
                 params = dict(self._agent_base_params())
                 params.update(planner_params or {})
@@ -3022,7 +3817,7 @@ class Orchestrator:
                 self._write_artifact_json(task_id=task_id, relpath=f"plan_candidates/attempt-{attempt:04d}.json", obj=plan.model_dump(mode="json"))
 
                 # PlanLint: catch thin/vague/under-verified plans before persisting/executing.
-                res = lint_plan(task=task, plan=plan, profiles_dir=self.paths.profiles_dir)
+                res = lint_plan(task=task, plan=plan, profiles_dir=self.paths.profiles_dir, policy=policy)
                 last_res = res
                 p_attempt = self._write_artifact_json(task_id=task_id, relpath=f"plan_lint/attempt-{attempt:04d}.json", obj=res.model_dump())
                 p_latest = self._write_artifact_json(task_id=task_id, relpath="plan_lint.json", obj=res.model_dump())
@@ -3224,6 +4019,7 @@ class Orchestrator:
                 run_key=run_key,
                 lvs=self._lvs_context(task_id=task_id),
                 suite_timeout_seconds=suite_timeout,
+                oracle_coverage_settings=self.config.oracle_coverage.model_dump(mode="json"),
             )
             # Update ledger deterministically from verdict timing (best-effort).
             spent_ms = 0
@@ -3317,11 +4113,146 @@ class Orchestrator:
         if t is None:
             raise KeyError(f"Unknown task_id: {task_id}")
 
-        # Default planner: deterministic 3-node plan (retrieve → implement → finalize).
-        # This is the always-on execution contract even when no planner agent is configured.
-        plan = TaskPlan(
-            task_id=task_id,
-            nodes=[
+        objective_contract_text = ""
+        objective_contract = (self.repo / "spec" / "objective_contract.md").resolve()
+        if objective_contract.exists():
+            try:
+                objective_contract_text = objective_contract.read_text(encoding="utf-8")
+            except Exception:
+                objective_contract_text = ""
+        policy = parse_plan_policy(objective_contract_text) or {}
+        plan_nodes = parse_plan_nodes(objective_contract_text)
+        if plan_nodes:
+            nodes: list[PlanNode] = []
+            for node_id, obj in plan_nodes:
+                title = str(obj.get("title") or node_id).strip() or node_id
+                objective = str(obj.get("objective") or "").strip()
+                depends_on = list(obj.get("depends_on") or [])
+                verify = str(obj.get("verify_profile") or verify_profile).strip() or verify_profile
+                acceptance = list(obj.get("acceptance_criteria") or [])
+                if not acceptance:
+                    acceptance = ["All verification gates pass for the chosen verify_profile."]
+                budget = dict(obj.get("budget") or {})
+                if "max_repairs" not in budget:
+                    budget["max_repairs"] = int(max_repairs)
+                if "candidates_per_attempt" not in budget:
+                    budget["candidates_per_attempt"] = 1
+                if "agent" not in budget:
+                    budget["agent"] = None
+                if "agent_params" not in budget:
+                    budget["agent_params"] = {}
+                nodes.append(
+                    PlanNode(
+                        node_id=node_id,
+                        title=title,
+                        objective=objective,
+                        depends_on=depends_on,
+                        verify_profile=verify,
+                        acceptance_criteria=acceptance,
+                        budget=budget,
+                    )
+                )
+            plan = TaskPlan(task_id=task_id, nodes=nodes, notes=["Contract-driven plan from objective contract."])
+            res = lint_plan(task=t, plan=plan, profiles_dir=self.paths.profiles_dir, policy=policy)
+            if not res.ok:
+                raise ValueError(f"PlanLint failed for contract plan: {json.dumps(res.model_dump(), indent=2)}")
+            self.set_plan(task_id=task_id, plan=plan)
+            return plan
+
+        # Contract-driven fallback: if objective contract contains subclaims, expand plan dynamically.
+        subclaims: list[tuple[str, str]] = []
+        obj_contract = (self.repo / "spec" / "objective_contract.md").resolve()
+        if obj_contract.exists():
+            try:
+                txt = obj_contract.read_text(encoding="utf-8")
+            except Exception:
+                txt = ""
+            if "## Contract Subclaims" in txt:
+                for ln in txt.splitlines():
+                    m = re.match(r"^-\\s*\\*\\*(.+?)\\*\\*:\\s*(.+?)\\s*\\(oracle:", ln.strip())
+                    if not m:
+                        continue
+                    sub_id = m.group(1).strip()
+                    desc = m.group(2).strip()
+                    if sub_id and desc:
+                        subclaims.append((sub_id, desc))
+            # Cap to keep planning bounded/deterministic.
+            subclaims = subclaims[:8]
+
+        # Deterministic CAAM template plan (preferred), with optional contract-driven expansion.
+        notes: list[str] = []
+        nodes: list[PlanNode] = []
+        template_sel: Any | None = None
+        template_expand_reasons: list[str] = []
+        tpl_enabled = True
+        try:
+            tpl_enabled = bool(int((os.environ.get("CODE_ASSIST_TEMPLATE_PLANNER_ENABLED") or "1").strip() or "1"))
+        except Exception:
+            tpl_enabled = True
+        if tpl_enabled:
+            try:
+                from code_assist.orchestrator.template_selector import build_template_plan
+                from code_assist.orchestrator.deficit_resolution import expand_plan_for_deficits
+
+                sel, tpl = build_template_plan(task=t, verify_profile=verify_profile, max_repairs=max_repairs)
+                plan0 = tpl.plan
+                plan0, _expand_reasons = expand_plan_for_deficits(task=t, plan=plan0, deficits=list(sel.deficits), max_repairs=max_repairs)
+                template_sel = sel
+                template_expand_reasons = list(_expand_reasons or [])
+                nodes = list(plan0.nodes or [])
+                notes = list(plan0.notes or [])
+                # Make the provenance explicit for callers/tests.
+                if not any("code_assist:template_plan" in (s or "") for s in (notes or [])):
+                    notes.append("code_assist:template_plan")
+            except Exception:
+                nodes = []
+                notes = ["code_assist:template_plan_failed_fallback"]
+        else:
+            nodes = []
+            notes = ["code_assist:template_plan_disabled"]
+
+        # Optional contract-driven subclaim expansion: insert claim nodes after retrieve.
+        if subclaims:
+            # Ensure retrieve exists (template plans always include it).
+            if not any(n.node_id == "retrieve" for n in nodes):
+                nodes.insert(
+                    0,
+                    PlanNode(
+                        node_id="retrieve",
+                        title="Gather context",
+                        objective="Review signals and locate relevant code",
+                        depends_on=[],
+                        verify_profile="no_gates",
+                        acceptance_criteria=["Context gathered; ready to implement."],
+                        budget={"max_repairs": 0, "candidates_per_attempt": 1, "agent": None, "agent_params": {}},
+                    ),
+                )
+            insert_at = 1
+            for sub_id, desc in subclaims:
+                nid = f"claim_{safe_key(sub_id)[:48]}"
+                nodes.insert(
+                    insert_at,
+                    PlanNode(
+                        node_id=nid,
+                        title=f"Subclaim: {sub_id}",
+                        objective=desc,
+                        depends_on=["retrieve"],
+                        verify_profile=verify_profile,
+                        acceptance_criteria=["All verification gates pass for the chosen verify_profile."],
+                        budget={"max_repairs": int(max_repairs), "candidates_per_attempt": 1, "agent": agent, "agent_params": agent_params or {}},
+                    ),
+                )
+                insert_at += 1
+            # If implement exists, make it depend on claim nodes (best-effort).
+            claim_ids = [n.node_id for n in nodes if n.node_id.startswith("claim_")]
+            for n in nodes:
+                if n.node_id == "implement" and claim_ids:
+                    n.depends_on = list(sorted(set(["retrieve"] + claim_ids)))
+            notes.append("code_assist:subclaims_expanded")
+
+        if not nodes:
+            # Last-resort fallback: preserve legacy behavior.
+            nodes = [
                 PlanNode(
                     node_id="retrieve",
                     title="Gather context",
@@ -3329,12 +4260,7 @@ class Orchestrator:
                     depends_on=[],
                     verify_profile="no_gates",
                     acceptance_criteria=["Context gathered; ready to implement."],
-                    budget={
-                        "max_repairs": 0,
-                        "candidates_per_attempt": 1,
-                        "agent": None,
-                        "agent_params": {},
-                    },
+                    budget={"max_repairs": 0, "candidates_per_attempt": 1, "agent": None, "agent_params": {}},
                 ),
                 PlanNode(
                     node_id="implement",
@@ -3343,12 +4269,7 @@ class Orchestrator:
                     depends_on=["retrieve"],
                     verify_profile=verify_profile,
                     acceptance_criteria=["All verification gates pass for the chosen verify_profile."],
-                    budget={
-                        "max_repairs": int(max_repairs),
-                        "candidates_per_attempt": 1,
-                        "agent": agent,
-                        "agent_params": agent_params or {},
-                    },
+                    budget={"max_repairs": int(max_repairs), "candidates_per_attempt": 1, "agent": agent, "agent_params": agent_params or {}},
                 ),
                 PlanNode(
                     node_id="finalize",
@@ -3357,21 +4278,61 @@ class Orchestrator:
                     depends_on=["implement"],
                     verify_profile=verify_profile,
                     acceptance_criteria=["No remaining failing gates."],
-                    budget={
-                        "max_repairs": 0,
-                        "candidates_per_attempt": 1,
-                        "agent": None,
-                        "agent_params": {},
-                    },
+                    budget={"max_repairs": 0, "candidates_per_attempt": 1, "agent": None, "agent_params": {}},
                 ),
-            ],
-            notes=["Default deterministic 3-node plan (no planner agent configured)."],
+            ]
+            notes = ["Default deterministic 3-node plan (fallback)."]
+
+        # Apply agent override to nodes that didn't specify one (preserve retrieve as read-only).
+        # Contract: by default, only the canonical implement node is agent-driven.
+        if agent:
+            for n in nodes:
+                if n.node_id != "implement":
+                    continue
+                try:
+                    if getattr(n.budget, "agent", None) in {None, ""}:
+                        n.budget.agent = str(agent)
+                    if not getattr(n.budget, "agent_params", None):
+                        n.budget.agent_params = dict(agent_params or {})
+                except Exception:
+                    continue
+
+        plan = TaskPlan(
+            task_id=task_id,
+            nodes=nodes,
+            notes=notes,
         )
 
         # Enforce the PlanLint contract before persisting; failure here indicates an internal bug.
-        res = lint_plan(task=t, plan=plan, profiles_dir=self.paths.profiles_dir)
+        res = lint_plan(task=t, plan=plan, profiles_dir=self.paths.profiles_dir, policy=policy)
         if not res.ok:
             raise ValueError(f"PlanLint failed for generated default plan: {json.dumps(res.model_dump(), indent=2)}")
+
+        # If this default plan came from CAAM templates, emit the same audit artifacts/events that
+        # plan_task() emits when explicitly using the template planner.
+        if template_sel is not None:
+            try:
+                self._write_artifact_json(task_id=task_id, relpath="plan_candidates/template.json", obj=plan.model_dump(mode="json"))
+                self._write_artifact_json(task_id=task_id, relpath="plan_lint/template.json", obj=res.model_dump())
+            except Exception:
+                pass
+            try:
+                self.log.append(
+                    Event(
+                        task_id=task_id,
+                        type="PLAN_TEMPLATE_PROPOSED",
+                        payload={
+                            "ok": bool(res.ok),
+                            "template_id": str(getattr(template_sel, "template_id", "")),
+                            "reasons": list(getattr(template_sel, "reasons", []) or []),
+                            "deficits": list(getattr(template_sel, "deficits", []) or []),
+                            "expanded": bool(template_expand_reasons),
+                            "expand_reasons": list(template_expand_reasons or []),
+                        },
+                    )
+                )
+            except Exception:
+                pass
 
         self.set_plan(task_id=task_id, plan=plan)
         return plan
@@ -3421,7 +4382,34 @@ class Orchestrator:
         (tdir / patch_name).write_text(patch_text, encoding="utf-8")
         proposal_dict = dict(proposal_dict)
         proposal_dict["patch_path"] = patch_name
-        (tdir / f"{proposal_key}.json").write_text(json.dumps(proposal_dict, indent=2), encoding="utf-8")
+        proposal_json_path = (tdir / f"{proposal_key}.json").resolve()
+        proposal_json_path.write_text(json.dumps(proposal_dict, indent=2), encoding="utf-8")
+
+        # Blackboard dual-write (best-effort). Keep payload minimal; inbox file is canonical.
+        try:
+            self.blackboard.upsert(
+                artifact_type=ArtifactType.proposal,
+                task_id=str(task_id),
+                node_id=None,
+                artifact_key=str(proposal_key),
+                knowledge_source=KnowledgeSource.executive,
+                status="complete",
+                path=str(proposal_json_path),
+                tags=["inbox", "proposal"],
+                searchable_text=str(proposal_dict.get("summary") or "")[:2000] if isinstance(proposal_dict, dict) else None,
+                indexed_fields={
+                    "proposal_key": str(proposal_key),
+                    "has_patch": True,
+                },
+                content={
+                    "proposal_key": str(proposal_key),
+                    "summary": str(proposal_dict.get("summary") or ""),
+                    "patch_path": str(patch_name),
+                    "files_changed": list(proposal_dict.get("files_changed") or []) if isinstance(proposal_dict, dict) else [],
+                },
+            )
+        except Exception:
+            pass
 
     def _enumerator_enqueue_candidates(
         self,
@@ -4113,8 +5101,8 @@ class Orchestrator:
                 "",
                 "    # Require at least some objective-related code to exist",
                 "    assert len(found_keywords) > 0, (",
-                f"        f\"No objective keywords found in codebase. \"",
-                f"        f\"Expected at least one of {{keywords}} to appear in src/ or tests/. \"",
+                "        f\"No objective keywords found in codebase. \"",
+                "        f\"Expected at least one of {keywords} to appear in src/ or tests/. \"",
                 f"        f\"Objective: {objective[:100]}\"",
                 "    )",
             ]
@@ -4233,10 +5221,10 @@ class Orchestrator:
                         "                found_in_tests = True",
                         "                break",
                         "",
-                        f"    # Acceptance criteria: objective must be reflected in code or tests",
-                        f"    assert found_in_impl or found_in_tests, (",
-                        f"        f\"Objective not reflected in codebase. \"",
-                        f"        f\"Expected keywords {{keywords}} to appear in {{implementation_paths}} or tests/. \"",
+                        "    # Acceptance criteria: objective must be reflected in code or tests",
+                        "    assert found_in_impl or found_in_tests, (",
+                        "        f\"Objective not reflected in codebase. \"",
+                        "        f\"Expected keywords {keywords} to appear in {implementation_paths} or tests/. \"",
                         f"        f\"Objective: {objective[:150]}\"",
                         "    )",
                     ]
@@ -4957,6 +5945,7 @@ class Orchestrator:
             extra_env=extra_env,
             run_key=run_key,
             lvs=self._lvs_context(task_id=transfer_id),
+            oracle_coverage_settings=self.config.oracle_coverage.model_dump(mode="json"),
         )
 
         # Repo fingerprint for audit.
@@ -5162,6 +6151,7 @@ class Orchestrator:
             extra_env=extra_env,
             run_key=run_key,
             lvs=self._lvs_context(task_id=transfer_id),
+            oracle_coverage_settings=self.config.oracle_coverage.model_dump(mode="json"),
         )
         rid = self.knowledge.add_skill_transfer_run(
             skill_id=skill_id,
@@ -5320,6 +6310,16 @@ class Orchestrator:
                 worktree = self.workspace.ensure_worktree(task_id, base_branch=target_branch)
                 # Contract compiler: materialize objective contract (if any) and inject enforceable oracle gates.
                 objective_contract = self._maybe_compile_objective_contract(task=task, worktree=worktree, task_id=task_id, act_on_pass=bool(act_on_pass))
+                # If the repo already has spec/ but isn't for objective contracts, avoid auto-injecting
+                # objective contract gates (prevents unrelated spec_lint failures on unrelated specs).
+                if objective_contract is not None:
+                    try:
+                        spec_dir = (worktree / "spec").resolve()
+                        contract_path = (worktree / "spec" / "objective_contract.md").resolve()
+                        if spec_dir.exists() and not contract_path.exists():
+                            objective_contract = None
+                    except Exception:
+                        pass
                 profile = self._inject_objective_contract_gates(profile=profile, contract=objective_contract)
                 profile, extra_env = self._prepare_profile_for_worktree(profile=profile, worktree=worktree)
                 # If we have an objective contract context, bootstrap minimal repo-grounded traces so
@@ -5340,16 +6340,27 @@ class Orchestrator:
                     extra_env=extra_env,
                     run_key="baseline",
                     lvs=self._lvs_context(task_id=task_id),
+                    oracle_coverage_settings=self.config.oracle_coverage.model_dump(mode="json"),
                 )
                 baseline_verdict, _baseline_report = self._enrich_and_enforce_oracle_policy(
-                    task_id=task_id, run_key="baseline", verdict=baseline_verdict
+                    task_id=task_id,
+                    run_key="baseline",
+                    verdict=baseline_verdict,
+                    profile=profile,
+                    task=task,
+                    touched_paths=None,
                 )
                 fc = classify_failure(baseline_verdict.primary_error)
                 self.log.append(
                     Event(
                         task_id=task_id,
                         type="VERIFICATION_RUN",
-                        payload={"kind": "baseline", "failure_class": fc.model_dump(), **baseline_verdict.model_dump(mode="json")},
+                        payload={
+                            "kind": "baseline",
+                            "failure_class": fc.model_dump(),
+                            "cpm_v2": (_baseline_report.get("cpm_v2") if isinstance(_baseline_report, dict) else None),
+                            **baseline_verdict.model_dump(mode="json"),
+                        },
                     )
                 )
                 self._emit_gate_events(task_id=task_id, verdict=baseline_verdict, kind="baseline")
@@ -5549,7 +6560,7 @@ class Orchestrator:
                         # Fallback routing/backoff:
                         # - If caller passed an explicit agent name, use that.
                         # - Else if an agent instance is already attached (tests/demos), use it as-is.
-                        # - Else auto-route based on stats, with mock fallback.
+                        # - Else auto-route based on stats, with config fallbacks.
                         chosen_agent = self.agent
                         if agent:
                             try:
@@ -5567,16 +6578,14 @@ class Orchestrator:
                         elif chosen_agent is None:
                             # Routing order:
                             # - Prefer statistically best agent first (keeps existing behavior/tests stable)
-                            # - Then config preferred agents (e.g. openai_compat -> hf_local -> mock)
-                            # - Always end with mock
+                            # - Then config preferred agents (e.g. openai_compat -> hf_local)
                             ordered: list[str] = []
                             best = self.log.best_agent_for_task_type(task_type=task.task_type, min_trials=3)
                             if best and (self.config.openai.enabled or best != "openai_compat"):
                                 ordered.append(best)
                             ordered.extend(
-                                self._effective_preferred_agents(list(self.config.routing.preferred_agents or ["openai_compat", "hf_local", "mock"]))
+                                self._effective_preferred_agents(list(self.config.routing.preferred_agents or ["openai_compat", "hf_local"]))
                             )
-                            ordered.append("mock")
                             agent_selection_inputs.update({"best_agent_by_stats": best, "routing_preferred_agents": list(self.config.routing.preferred_agents or [])})
                             # de-dup preserving order
                             seen: set[str] = set()
@@ -5652,13 +6661,13 @@ class Orchestrator:
                                             },
                                         )
                                     )
-                                    # Budget-aware fallback: if OpenAI is blocked, try hf_local then mock.
+                                    # Budget-aware fallback: if OpenAI is blocked, try hf_local.
                                     msg = str(e)
                                     if "Daily budget exceeded" in msg and producer.name == "openai_compat":
                                         params = dict(self._agent_base_params())
                                         params.update(agent_params or {})
                                         generated = None
-                                        for nm in ["hf_local", "mock"]:
+                                        for nm in ["hf_local"]:
                                             try:
                                                 producer2 = self.agent_registry.create(nm, params)
                                                 self.log.append(
@@ -5700,33 +6709,6 @@ class Orchestrator:
                                                 continue
                                         if generated is None:
                                             raise
-                                    # HF local runtime failure: fall back to mock.
-                                    elif producer.name == "hf_local":
-                                        params = dict(self._agent_base_params())
-                                        params.update(agent_params or {})
-                                        producer2 = self.agent_registry.create("mock", params)
-                                        self.log.append(
-                                            Event(
-                                                task_id=task_id,
-                                                type="AGENT_CALLED",
-                                                payload={
-                                                    "agent": producer2.name,
-                                                    "attempt": attempt,
-                                                    "candidate": cand,
-                                                    "context_pack": str(context_path),
-                                                    "agent_kernel_version": getattr(producer2, "kernel_version", "unknown"),
-                                                    "prompt_hash": getattr(producer2, "prompt_hash", None),
-                                                },
-                                            )
-                                        )
-                                        generated = producer2.propose_fix(
-                                            task_id=task_id,
-                                            repo_root=self.repo,
-                                            worktree=worktree,
-                                            context_pack_path=context_path,
-                                            attempt=attempt,
-                                        )
-                                        producer = producer2
                                     else:
                                         raise
                                 chosen_agent = producer
@@ -5737,9 +6719,23 @@ class Orchestrator:
                                     # Task-level action space enforcement (no node context).
                                     # Ensures docs-ish objectives reject non-docs patches with a stable reason,
                                     # before generic prod/test heuristics fire.
-                                    task_as = derive_task_action_space(task_objective=task.objective or "")
-                                    if str(task_as.kind or "") == "docs_only":
-                                        self._enforce_docs_only_guardrail(touched_paths=list(touched))
+                                    obj_contract = (worktree / "spec" / "objective_contract.md").resolve()
+                                    obj_text = ""
+                                    if obj_contract.exists():
+                                        try:
+                                            obj_text = obj_contract.read_text(encoding="utf-8")
+                                        except Exception:
+                                            obj_text = ""
+                                    task_as = derive_task_action_space(
+                                        task_objective=task.objective or "",
+                                        contract_text=obj_text,
+                                    )
+                                    req = list(getattr(task_as, "must_touch_any_of", []) or [])
+                                    if req:
+                                        msg = str(getattr(task_as, "must_touch_message", "") or "").strip()
+                                        self._enforce_must_touch_any_of(touched_paths=list(touched), required_prefixes=req, message=msg)
+                                    # Always enforce docs-ish guardrail (stable policy reason).
+                                    self._enforce_docsish_guardrail(objective=task.objective or "", touched_paths=list(touched))
                                     self.policy.validate_patch_text(patch_text, task_type=task.task_type)
                                 except PolicyError as e:
                                     proposals_rejected.append({"proposal_key": proposal_key, "reason": str(e), "agent": chosen_agent.name})
@@ -5859,39 +6855,143 @@ class Orchestrator:
                                     payload={"proposal_key": proposal_key, "reason": f"Patch does not apply cleanly: {reason}"},
                                 )
                             )
-                            self.log.mark_proposal_consumed(task_id, proposal_key)
+                            # Do NOT permanently consume non-applying patches: earlier repairs can
+                            # change the worktree so a later proposal applies cleanly (stacked patches).
                             continue
                         acceptable.append(ev)
 
+                    # CAAM L3: playbook-based candidate biasing (best-effort).
+                    playbook_id_used: str | None = None
+                    failure_sig_used: str | None = None
+                    preferred_source_type: str | None = None
+                    preferred_source_name: str | None = None
+                    try:
+                        if self.knowledge is not None and last_verdict is not None and str(getattr(last_verdict, "status", "") or "") == "FAIL":
+                            failure_sig_used = failure_signature(
+                                primary_error=getattr(last_verdict, "primary_error", None),
+                                failed_gates=list(getattr(last_verdict, "failed_gates", []) or []),
+                            )
+                            pbs = self.knowledge.match_playbooks(task_type=str(task.task_type or "unknown"), failure_sig=str(failure_sig_used))
+                            from code_assist.orchestrator.meta_playbooks import preferred_source_from_playbooks
+
+                            playbook_id_used, preferred_source_type, preferred_source_name = preferred_source_from_playbooks(pbs)
+                            from code_assist.orchestrator.meta_policy import candidate_playbook_boost
+
+                            for ev in acceptable:
+                                src = ev.get("source") if isinstance(ev.get("source"), dict) else {}
+                                boost = candidate_playbook_boost(preferred_source_type=preferred_source_type, candidate_source=src)
+                                ev["meta_boost"] = float(boost)
+                                ev["meta_judge_score"] = float(ev.get("judge_score") or 0.0) + float(boost)
+                    except Exception:
+                        playbook_id_used = None
+                        failure_sig_used = None
+
                     selected: tuple[str, Any, Path] | None = None
                     if acceptable:
-                        # Priority 1.3: Use VOI for candidate ordering (opt-in via env var)
-                        use_voi_ordering = False
+                        # Discovery buffer: max-reward reuse scoring (PUCT-style, no weight updates).
+                        use_discovery = True
                         try:
-                            use_voi_ordering = bool(int((os.environ.get("CODE_ASSIST_USE_VOI_ORDERING") or "0").strip() or "0"))
+                            use_discovery = bool(int((os.environ.get("CODE_ASSIST_USE_DISCOVERY_BUFFER") or "1").strip() or "1"))
                         except Exception:
-                            pass
-                        
-                        if use_voi_ordering:
-                            # Sort by VOI score (higher is better), fallback to judge_score
+                            use_discovery = True
+                        if use_discovery:
+                            key = f"{task_id}:task"
+                            buf = self._discovery_buffers.get(key)
+                            if buf is None:
+                                c = 1.0
+                                try:
+                                    c = float(os.environ.get("CODE_ASSIST_DISCOVERY_C") or "1.0")
+                                except Exception:
+                                    c = 1.0
+                                # Load persisted discovery buffer if available.
+                                loaded = None
+                                try:
+                                    if self.knowledge is not None:
+                                        loaded = self.knowledge.load_discovery_buffer_dict(task_id=task_id, node_id=None)
+                                except Exception:
+                                    loaded = None
+                                buf = DiscoveryBuffer(task_id=task_id, node_id=None, c=c)
+                                if isinstance(loaded, dict):
+                                    try:
+                                        buf.c = float(loaded.get("c") or c)
+                                        buf.total_expansions = int(loaded.get("total_expansions") or 0)
+                                        st = loaded.get("states") if isinstance(loaded.get("states"), dict) else {}
+                                        for pk, v in (st or {}).items():
+                                            if not pk or not isinstance(v, dict):
+                                                continue
+                                            buf.states[str(pk)] = DiscoveryState(
+                                                proposal_key=str(pk),
+                                                max_reward=float(v.get("max_reward") or 0.0),
+                                                visits=int(v.get("visits") or 0),
+                                                last_reward=float(v.get("last_reward") or 0.0),
+                                            )
+                                    except Exception:
+                                        pass
+                                self._discovery_buffers[key] = buf
+                            buf.update_from_candidates(acceptable)
+                            score_map = buf.score_candidates(acceptable)
+                            for ev in acceptable:
+                                k = str(ev.get("proposal_key") or "")
+                                if k:
+                                    ev["discovery_score"] = float(score_map.get(k, 0.0))
                             best_ev = sorted(
                                 acceptable,
                                 key=lambda x: (
-                                    -float(x.get("voi_score") or 0.0),
-                                    -float(x.get("judge_score") or 0.0),
+                                    -float(x.get("discovery_score") or 0.0),
+                                    -float(x.get("meta_judge_score") or x.get("judge_score") or 0.0),
                                     str(x.get("proposal_key") or ""),
                                 ),
                             )[0]
-                            selected_reason = "voi_best_score"
+                            selected_reason = "discovery_buffer_best_score"
                         else:
-                            # Default: use judge_score (backward compatible)
-                            best_ev = sorted(acceptable, key=lambda x: (-float(x.get("judge_score") or 0.0), str(x.get("proposal_key") or "")))[0]
-                            selected_reason = "deterministic_judge_best_score"
+                            # Priority 1.3: Use VOI for candidate ordering (opt-in via env var)
+                            use_voi_ordering = False
+                            try:
+                                use_voi_ordering = bool(int((os.environ.get("CODE_ASSIST_USE_VOI_ORDERING") or "0").strip() or "0"))
+                            except Exception:
+                                pass
+
+                            if use_voi_ordering:
+                                # Sort by VOI score (higher is better), fallback to judge_score
+                                best_ev = sorted(
+                                    acceptable,
+                                    key=lambda x: (
+                                        -float(x.get("voi_score") or 0.0),
+                                        -float(x.get("meta_judge_score") or x.get("judge_score") or 0.0),
+                                        str(x.get("proposal_key") or ""),
+                                    ),
+                                )[0]
+                                selected_reason = "voi_best_score"
+                            else:
+                                # Default: use judge_score (backward compatible)
+                                best_ev = sorted(
+                                    acceptable,
+                                    key=lambda x: (
+                                        -float(x.get("meta_judge_score") or x.get("judge_score") or 0.0),
+                                        str(x.get("proposal_key") or ""),
+                                    ),
+                                )[0]
+                                selected_reason = "deterministic_judge_best_score"
                         
                         best_key = str(best_ev.get("proposal_key") or "")
                         if best_key in cand_map:
                             prop, pp = cand_map[best_key]
                             selected = (best_key, prop, pp)
+                            if use_discovery:
+                                try:
+                                    buf.record_selected(best_key)
+                                    self._write_artifact_json(
+                                        task_id=task_id,
+                                        relpath="discovery_buffer/latest.json",
+                                        obj=buf.to_dict(),
+                                    )
+                                    try:
+                                        if self.knowledge is not None:
+                                            self.knowledge.save_discovery_buffer_dict(buf=buf.to_dict())
+                                    except Exception:
+                                        pass
+                                except Exception:
+                                    pass
                             
                             # Priority 1.1 & 1.2: Track candidate in frontier and DAG (Phase 1: observability)
                             # Priority 4.2: Record candidate metrics
@@ -6118,9 +7218,16 @@ class Orchestrator:
                         extra_env=merged_env,
                         run_key=f"repair-{attempt:04d}",
                         lvs=self._lvs_context(task_id=task_id),
+                        oracle_coverage_settings=self.config.oracle_coverage.model_dump(mode="json"),
                     )
                     verdict, _repair_report = self._enrich_and_enforce_oracle_policy(
-                        task_id=task_id, run_key=f"repair-{attempt:04d}", verdict=verdict
+                        task_id=task_id,
+                        run_key=f"repair-{attempt:04d}",
+                        verdict=verdict,
+                        profile=prof_for_verify,
+                        task=task,
+                        touched_paths=list(selected_patch_touched),
+                        risk_tier=(r0.risk_tier if r0 is not None else None),
                     )
                     # Update stuckness signals for this attempt.
                     try:
@@ -6148,6 +7255,7 @@ class Orchestrator:
                                 "attempt": attempt,
                                 "proposal_key": proposal_key,
                                 "failure_class": fc.model_dump(),
+                                "cpm_v2": (_repair_report.get("cpm_v2") if isinstance(_repair_report, dict) else None),
                                 **verdict.model_dump(mode="json"),
                             },
                         )
@@ -6171,6 +7279,95 @@ class Orchestrator:
                         )
                     except Exception:
                         pass  # Metrics recording is optional
+
+                    # CAAM L3: record playbook application outcome (best-effort).
+                    try:
+                        if self.knowledge is not None and playbook_id_used and failure_sig_used:
+                            self.knowledge.record_playbook_application(
+                                playbook_id=str(playbook_id_used),
+                                task_id=str(task_id),
+                                matched_failure_sig=str(failure_sig_used),
+                                outcome=str(verdict.status),
+                            )
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="PLAYBOOK_APPLIED",
+                                    payload={
+                                        "playbook_id": str(playbook_id_used),
+                                        "matched_failure_sig": str(failure_sig_used),
+                                        "outcome": str(verdict.status),
+                                    },
+                                )
+                            )
+                    except Exception:
+                        pass
+
+                    # Discovery buffer: update outcome reward (PASS=1, FAIL=0).
+                    try:
+                        if use_discovery:
+                            buf_key = f"{task_id}:task"
+                            buf = self._discovery_buffers.get(buf_key)
+                            if buf is not None:
+                                # Compute time and lint/format pass for richer discovery reward.
+                                verify_ms = 0
+                                lint_pass = None
+                                format_pass = None
+                                try:
+                                    verify_ms = int(sum(int(r.duration_ms) for r in (verdict.setup_results or []) + (verdict.gate_results or [])))
+                                except Exception:
+                                    verify_ms = 0
+                                try:
+                                    for gr in list(verdict.gate_results or []):
+                                        if gr.name == "ruff":
+                                            lint_pass = (gr.status == "PASS")
+                                        if gr.name == "format":
+                                            format_pass = (gr.status == "PASS")
+                                except Exception:
+                                    pass
+                                path_pen, path_hits = self._path_risk_penalty(touched_paths=list(selected_patch_touched))
+                                reward, components = self._compute_discovery_reward(
+                                    verdict=verdict,
+                                    baseline_report=_baseline_report if isinstance(_baseline_report, dict) else None,
+                                    repair_report=_repair_report if isinstance(_repair_report, dict) else None,
+                                    risk_tier=(r0.risk_tier if r0 is not None else None),
+                                    baseline_failed_gates=len(list(baseline_verdict.failed_gates or [])),
+                                    repair_failed_gates=len(list(verdict.failed_gates or [])),
+                                    touched_paths=list(selected_patch_touched),
+                                    loc_delta=(int(patch_loc_delta(read_and_normalize_patch(patch_path))) if patch_path else None),
+                                    evidence_patch=is_evidence_patch(list(selected_patch_touched)),
+                                    policy_risk_penalty=(0.2 if (r0.risk_tier if r0 is not None else "").lower() == "critical" else (0.1 if (r0.risk_tier if r0 is not None else "").lower() == "high" else 0.0)),
+                                    verify_duration_ms=verify_ms,
+                                    lint_pass=lint_pass,
+                                    format_pass=format_pass,
+                                    path_risk_penalty=path_pen,
+                                )
+                                buf.record_outcome(proposal_key, reward)
+                                self._write_artifact_json(
+                                    task_id=task_id,
+                                    relpath="discovery_buffer/latest.json",
+                                    obj=buf.to_dict(),
+                                )
+                                try:
+                                    if self.knowledge is not None:
+                                        self.knowledge.save_discovery_buffer_dict(buf=buf.to_dict())
+                                except Exception:
+                                    pass
+                                self.log.append(
+                                    Event(
+                                        task_id=task_id,
+                                        type="DISCOVERY_BUFFER_UPDATED",
+                                        payload={
+                                            "node_id": None,
+                                            "proposal_key": proposal_key,
+                                            "reward": reward,
+                                            "components": components,
+                                            "path_risk_hits": path_hits,
+                                        },
+                                    )
+                                )
+                    except Exception:
+                        pass
 
                     # Post-verify enrichment: attach outcome refs + key signals (gate/coverage/flake/confidence).
                     try:
@@ -6250,6 +7447,22 @@ class Orchestrator:
                     if verdict.status == "PASS":
                         task.status = "PROMOTE"
                         self.log.upsert_task(task)
+                        cpm_reason = self._cpm_promotion_block_reason(report=_repair_report if isinstance(_repair_report, dict) else {})
+                        if cpm_reason:
+                            task.status = "FAILED"
+                            self.log.upsert_task(task)
+                            self.log.append(
+                                Event(
+                                    task_id=task_id,
+                                    type="PROMOTION_BLOCKED",
+                                    payload={
+                                        "reason": cpm_reason,
+                                        "run_key": f"repair-{attempt:04d}",
+                                        "cpm_v2": (_repair_report.get("cpm_v2") if isinstance(_repair_report, dict) else None),
+                                    },
+                                )
+                            )
+                            return Verdict(task_id=task_id, status="FAIL", primary_error="Promotion blocked: CPM-CA v2 thresholds not met.")
                         # Capability token check (optional): block promotion for high-risk changes.
                         self._enforce_capability_tokens(task_id=task_id, worktree=worktree, target_branch=target_branch)
                         # Human approval: never merge without explicit approval.
@@ -6396,6 +7609,22 @@ class Orchestrator:
                         if self._git_has_diff_against(worktree=worktree, base_ref=target_branch, head_ref="HEAD"):
                             task.status = "PROMOTE"
                             self.log.upsert_task(task)
+                            cpm_reason = self._cpm_promotion_block_reason(report=_baseline_report if isinstance(_baseline_report, dict) else {})
+                            if cpm_reason:
+                                task.status = "FAILED"
+                                self.log.upsert_task(task)
+                                self.log.append(
+                                    Event(
+                                        task_id=task_id,
+                                        type="PROMOTION_BLOCKED",
+                                        payload={
+                                            "reason": cpm_reason,
+                                            "run_key": "baseline",
+                                            "cpm_v2": (_baseline_report.get("cpm_v2") if isinstance(_baseline_report, dict) else None),
+                                        },
+                                    )
+                                )
+                                return Verdict(task_id=task_id, status="FAIL", primary_error="Promotion blocked: CPM-CA v2 thresholds not met.")
                             # Capability token check (optional): block promotion for high-risk changes.
                             self._enforce_capability_tokens(task_id=task_id, worktree=worktree, target_branch=target_branch)
                             # Human approval: never merge without explicit approval.
@@ -6530,7 +7759,6 @@ class Orchestrator:
                     if chosen == "hf_local_planner":
                         try:
                             import torch  # type: ignore
-                            import transformers  # type: ignore
                             # Actually test torch works (not just imports) - catches native library errors
                             _ = torch.tensor([1.0])
                         except Exception as e:
@@ -6703,9 +7931,27 @@ class Orchestrator:
                     extra_env=final_env,
                     run_key="final",
                     lvs=self._lvs_context(task_id=task_id),
+                    oracle_coverage_settings=self.config.oracle_coverage.model_dump(mode="json"),
                 )
-                final, _final_report = self._enrich_and_enforce_oracle_policy(task_id=task_id, run_key="final", verdict=final)
-                self.log.append(Event(task_id=task_id, type="VERIFICATION_RUN", payload={"kind": "final", **final.model_dump(mode="json")}))
+                final, _final_report = self._enrich_and_enforce_oracle_policy(
+                    task_id=task_id,
+                    run_key="final",
+                    verdict=final,
+                    profile=final_profile,
+                    task=task,
+                    touched_paths=None,
+                )
+                self.log.append(
+                    Event(
+                        task_id=task_id,
+                        type="VERIFICATION_RUN",
+                        payload={
+                            "kind": "final",
+                            "cpm_v2": (_final_report.get("cpm_v2") if isinstance(_final_report, dict) else None),
+                            **final.model_dump(mode="json"),
+                        },
+                    )
+                )
                 self._emit_gate_events(task_id=task_id, verdict=final, kind="final")
                 if final.status != "PASS":
                     task.status = "FAILED"
@@ -6732,6 +7978,22 @@ class Orchestrator:
 
                 task.status = "PROMOTE"
                 self.log.upsert_task(task)
+                cpm_reason = self._cpm_promotion_block_reason(report=_final_report if isinstance(_final_report, dict) else {})
+                if cpm_reason:
+                    task.status = "FAILED"
+                    self.log.upsert_task(task)
+                    self.log.append(
+                        Event(
+                            task_id=task_id,
+                            type="PROMOTION_BLOCKED",
+                            payload={
+                                "reason": cpm_reason,
+                                "run_key": "final",
+                                "cpm_v2": (_final_report.get("cpm_v2") if isinstance(_final_report, dict) else None),
+                            },
+                        )
+                    )
+                    return Verdict(task_id=task_id, status="FAIL", primary_error="Promotion blocked: CPM-CA v2 thresholds not met.")
                 if promote_mode == "pr":
                     if not self._git_has_diff_against(worktree=worktree, base_ref=target_branch, head_ref="HEAD"):
                         task.status = "DONE"
@@ -7180,36 +8442,7 @@ class Orchestrator:
                                     },
                                 )
                             )
-                            # Node-level fallback: if hf_local fails, fall back to mock (keeps orchestrator resilient).
-                            if producer.name == "hf_local":
-                                params = dict(self._agent_base_params())
-                                params.update(default_agent_params or {})
-                                producer2 = self.agent_registry.create("mock", params)
-                                self.log.append(
-                                    Event(
-                                        task_id=task_id,
-                                        type="AGENT_CALLED",
-                                        payload={
-                                            "agent": producer2.name,
-                                            "attempt": attempt,
-                                            "candidate": c,
-                                            "node_id": node.node_id,
-                                            "context_pack": str(context_path),
-                                            "agent_kernel_version": getattr(producer2, "kernel_version", "unknown"),
-                                            "prompt_hash": getattr(producer2, "prompt_hash", None),
-                                        },
-                                    )
-                                )
-                                generated = producer2.propose_fix(
-                                    task_id=task_id,
-                                    repo_root=self.repo,
-                                    worktree=worktree,
-                                    context_pack_path=context_path,
-                                    attempt=attempt,
-                                )
-                                producer = producer2
-                            else:
-                                raise
+                            raise
                         chosen_agent = producer
                         chosen_agent_name = chosen_agent.name
                         proposal_key = f"{prefix}generated-{attempt:04d}-{c:02d}"
@@ -7218,12 +8451,25 @@ class Orchestrator:
                             touched = self.policy.touched_paths(patch_text)
                             
                             # Contract-derived action space enforcement (ASI-aligned)
-                            # Use derived_action_space if available (for retrieve nodes), otherwise use node_contract.action_space
+                            # Use derived_action_space if available (for retrieve nodes), otherwise use node_contract.action_space.
                             effective_action_space: ActionSpace | None = None
                             if derived_action_space is not None:
                                 effective_action_space = derived_action_space
                             elif node_contract and node_contract.action_space:
                                 effective_action_space = node_contract.action_space
+                            elif not list(getattr(node, "allowed_prefixes", []) or []):
+                                # Fall back to task-level action space when node doesn't constrain paths.
+                                obj_contract = (worktree / "spec" / "objective_contract.md").resolve()
+                                obj_text = ""
+                                if obj_contract.exists():
+                                    try:
+                                        obj_text = obj_contract.read_text(encoding="utf-8")
+                                    except Exception:
+                                        obj_text = ""
+                                effective_action_space = derive_task_action_space(
+                                    task_objective=task.objective or "",
+                                    contract_text=obj_text,
+                                )
                             
                             if effective_action_space:
                                 # Enforce can_modify_files constraint
@@ -7233,9 +8479,13 @@ class Orchestrator:
                                         f"Reason: {effective_action_space.derivation_reason}"
                                     )
 
-                                # Docs-only guardrail (stable reason before generic policy).
-                                if str(effective_action_space.kind or "") == "docs_only":
-                                    self._enforce_docs_only_guardrail(touched_paths=list(touched))
+                                # Enforce "must touch" constraint before generic policy (stable reason).
+                                req = list(getattr(effective_action_space, "must_touch_any_of", []) or [])
+                                if req:
+                                    msg = str(getattr(effective_action_space, "must_touch_message", "") or "").strip()
+                                    self._enforce_must_touch_any_of(touched_paths=list(touched), required_prefixes=req, message=msg)
+                                # Always enforce docs-ish guardrail (stable policy reason).
+                                self._enforce_docsish_guardrail(objective=task.objective or "", touched_paths=list(touched))
                                 
                                 # Enforce allowed_prefixes constraint
                                 if effective_action_space.allowed_prefixes:
@@ -7253,6 +8503,8 @@ class Orchestrator:
                                         touched_paths=list(touched),
                                         node_id=node.node_id,
                                     )
+                            # Ensure docs-ish guardrail applies even when action space is permissive.
+                            self._enforce_docsish_guardrail(objective=task.objective or "", touched_paths=list(touched))
                             
                             self.policy.validate_patch_text(patch_text, task_type=task.task_type)
                         except PolicyError as e:
@@ -7346,6 +8598,9 @@ class Orchestrator:
             cand_map: dict[str, tuple[Any, Path]] = {k: (p, pp) for (k, p, pp) in available}
             acceptable: list[dict[str, Any]] = []
             for proposal_key, proposal, patch_path in available:
+                node_allowed_prefixes = list(getattr(node, "allowed_prefixes", []) or [])
+                if not node_allowed_prefixes:
+                    node_allowed_prefixes = None
                 ev = self._evaluate_candidate_patch(
                     task=task,
                     worktree=worktree,
@@ -7357,7 +8612,7 @@ class Orchestrator:
                     require_evidence_patch=bool(req_evidence),
                     max_loc_delta=max_loc_delta,
                     node_id=node.node_id,
-                    node_allowed_prefixes=list(getattr(node, "allowed_prefixes", []) or []),
+                    node_allowed_prefixes=node_allowed_prefixes,
                     node_contract=node_contract,  # Use contract-derived action space
                     action_space=derived_action_space,  # Pass derived action space for retrieve nodes
                     context_pack_path=context_path,
@@ -7387,14 +8642,115 @@ class Orchestrator:
                     continue
                 acceptable.append(ev)
 
+            # CAAM L3: playbook-based candidate biasing for node runs (best-effort).
+            playbook_id_used: str | None = None
+            failure_sig_used: str | None = None
+            preferred_source_type: str | None = None
+            preferred_source_name: str | None = None
+            try:
+                if self.knowledge is not None and last_verdict is not None and str(getattr(last_verdict, "status", "") or "") == "FAIL":
+                    failure_sig_used = failure_signature(
+                        primary_error=getattr(last_verdict, "primary_error", None),
+                        failed_gates=list(getattr(last_verdict, "failed_gates", []) or []),
+                    )
+                    pbs = self.knowledge.match_playbooks(task_type=str(task.task_type or "unknown"), failure_sig=str(failure_sig_used))
+                    from code_assist.orchestrator.meta_playbooks import preferred_source_from_playbooks
+
+                    playbook_id_used, preferred_source_type, preferred_source_name = preferred_source_from_playbooks(pbs)
+                    from code_assist.orchestrator.meta_policy import candidate_playbook_boost
+
+                    for ev in acceptable:
+                        src = ev.get("source") if isinstance(ev.get("source"), dict) else {}
+                        boost = candidate_playbook_boost(preferred_source_type=preferred_source_type, candidate_source=src)
+                        ev["meta_boost"] = float(boost)
+                        ev["meta_judge_score"] = float(ev.get("judge_score") or 0.0) + float(boost)
+            except Exception:
+                playbook_id_used = None
+                failure_sig_used = None
+
             selected: tuple[str, Any, Path] | None = None
             if acceptable:
-                best_ev = sorted(acceptable, key=lambda x: (-float(x.get("judge_score") or 0.0), str(x.get("proposal_key") or "")))[0]
+                use_discovery = True
+                try:
+                    use_discovery = bool(int((os.environ.get("CODE_ASSIST_USE_DISCOVERY_BUFFER") or "1").strip() or "1"))
+                except Exception:
+                    use_discovery = True
+                if use_discovery:
+                    key = f"{task_id}:{node.node_id}"
+                    buf = self._discovery_buffers.get(key)
+                    if buf is None:
+                        c = 1.0
+                        try:
+                            c = float(os.environ.get("CODE_ASSIST_DISCOVERY_C") or "1.0")
+                        except Exception:
+                            c = 1.0
+                        loaded = None
+                        try:
+                            if self.knowledge is not None:
+                                loaded = self.knowledge.load_discovery_buffer_dict(task_id=task_id, node_id=node.node_id)
+                        except Exception:
+                            loaded = None
+                        buf = DiscoveryBuffer(task_id=task_id, node_id=node.node_id, c=c)
+                        if isinstance(loaded, dict):
+                            try:
+                                buf.c = float(loaded.get("c") or c)
+                                buf.total_expansions = int(loaded.get("total_expansions") or 0)
+                                st = loaded.get("states") if isinstance(loaded.get("states"), dict) else {}
+                                for pk, v in (st or {}).items():
+                                    if not pk or not isinstance(v, dict):
+                                        continue
+                                    buf.states[str(pk)] = DiscoveryState(
+                                        proposal_key=str(pk),
+                                        max_reward=float(v.get("max_reward") or 0.0),
+                                        visits=int(v.get("visits") or 0),
+                                        last_reward=float(v.get("last_reward") or 0.0),
+                                    )
+                            except Exception:
+                                pass
+                        self._discovery_buffers[key] = buf
+                    buf.update_from_candidates(acceptable)
+                    score_map = buf.score_candidates(acceptable)
+                    for ev in acceptable:
+                        k = str(ev.get("proposal_key") or "")
+                        if k:
+                            ev["discovery_score"] = float(score_map.get(k, 0.0))
+                    best_ev = sorted(
+                        acceptable,
+                        key=lambda x: (
+                            -float(x.get("discovery_score") or 0.0),
+                            -float(x.get("meta_judge_score") or x.get("judge_score") or 0.0),
+                            str(x.get("proposal_key") or ""),
+                        ),
+                    )[0]
+                    selected_reason = "discovery_buffer_best_score"
+                else:
+                    best_ev = sorted(
+                        acceptable,
+                        key=lambda x: (
+                            -float(x.get("meta_judge_score") or x.get("judge_score") or 0.0),
+                            str(x.get("proposal_key") or ""),
+                        ),
+                    )[0]
+                    selected_reason = "deterministic_judge_best_score"
                 best_key = str(best_ev.get("proposal_key") or "")
                 if best_key in cand_map:
                     prop, pp = cand_map[best_key]
                     selected = (best_key, prop, pp)
-                    selected_reason = "deterministic_judge_best_score"
+                    if use_discovery:
+                        try:
+                            buf.record_selected(best_key)
+                            self._write_artifact_json(
+                                task_id=task_id,
+                                relpath=f"discovery_buffer/node_{node.node_id}/latest.json",
+                                obj=buf.to_dict(),
+                            )
+                            try:
+                                if self.knowledge is not None:
+                                    self.knowledge.save_discovery_buffer_dict(buf=buf.to_dict())
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
 
             # Compute risk tier for the selected patch (best-effort; deterministic).
             node_risk_decision: RiskDecision | None = None
@@ -7628,6 +8984,92 @@ class Orchestrator:
             state.last_verdict = verdict.model_dump(mode="json")
             self.set_node_state(task_id=task_id, state=state)
 
+            # CAAM L3: record playbook application outcome for node runs (best-effort).
+            try:
+                if self.knowledge is not None and playbook_id_used and failure_sig_used:
+                    self.knowledge.record_playbook_application(
+                        playbook_id=str(playbook_id_used),
+                        task_id=str(task_id),
+                        matched_failure_sig=str(failure_sig_used),
+                        outcome=str(verdict.status),
+                    )
+                    self.log.append(
+                        Event(
+                            task_id=task_id,
+                            type="PLAYBOOK_APPLIED",
+                            payload={
+                                "playbook_id": str(playbook_id_used),
+                                "matched_failure_sig": str(failure_sig_used),
+                                "outcome": str(verdict.status),
+                                "node_id": node.node_id,
+                            },
+                        )
+                    )
+            except Exception:
+                pass
+
+            # Discovery buffer: update outcome reward (PASS=1, FAIL=0).
+            try:
+                if use_discovery:
+                    buf_key = f"{task_id}:{node.node_id}"
+                    buf = self._discovery_buffers.get(buf_key)
+                    if buf is not None:
+                        verify_ms = 0
+                        lint_pass = None
+                        format_pass = None
+                        try:
+                            verify_ms = int(sum(int(r.duration_ms) for r in (verdict.setup_results or []) + (verdict.gate_results or [])))
+                        except Exception:
+                            verify_ms = 0
+                        try:
+                            for gr in list(verdict.gate_results or []):
+                                if gr.name == "ruff":
+                                    lint_pass = (gr.status == "PASS")
+                                if gr.name == "format":
+                                    format_pass = (gr.status == "PASS")
+                        except Exception:
+                            pass
+                        path_pen, path_hits = self._path_risk_penalty(touched_paths=list(selected_patch_touched))
+                        reward, components = self._compute_discovery_reward(
+                            verdict=verdict,
+                            risk_tier=(r0.risk_tier if r0 is not None else None),
+                            repair_failed_gates=len(list(verdict.failed_gates or [])),
+                            touched_paths=list(selected_patch_touched),
+                            loc_delta=(int(patch_loc_delta(read_and_normalize_patch(patch_path))) if patch_path else None),
+                            evidence_patch=is_evidence_patch(list(selected_patch_touched)),
+                            policy_risk_penalty=(0.2 if (r0.risk_tier if r0 is not None else "").lower() == "critical" else (0.1 if (r0.risk_tier if r0 is not None else "").lower() == "high" else 0.0)),
+                            verify_duration_ms=verify_ms,
+                            lint_pass=lint_pass,
+                            format_pass=format_pass,
+                            path_risk_penalty=path_pen,
+                        )
+                        buf.record_outcome(proposal_key, reward)
+                        self._write_artifact_json(
+                            task_id=task_id,
+                            relpath=f"discovery_buffer/node_{node.node_id}/latest.json",
+                            obj=buf.to_dict(),
+                        )
+                        try:
+                            if self.knowledge is not None:
+                                self.knowledge.save_discovery_buffer_dict(buf=buf.to_dict())
+                        except Exception:
+                            pass
+                        self.log.append(
+                            Event(
+                                task_id=task_id,
+                                type="DISCOVERY_BUFFER_UPDATED",
+                                payload={
+                                    "node_id": node.node_id,
+                                    "proposal_key": proposal_key,
+                                    "reward": reward,
+                                    "components": components,
+                                    "path_risk_hits": path_hits,
+                                },
+                            )
+                        )
+            except Exception:
+                pass
+
             # Post-verify enrichment for node runs: attach outcome refs (multi-profile verdict files).
             try:
                 # When using risk bundles we run a single (possibly merged) profile under label=bundle_name.
@@ -7753,5 +9195,3 @@ class Orchestrator:
             subprocess.run(args, cwd=str(self.repo), check=True, capture_output=True, text=True)
             self.log.append(Event(task_id=task_id, type="ROLLED_BACK", payload={"merge_commit": merge_commit}))
             return str(merge_commit)
-
-

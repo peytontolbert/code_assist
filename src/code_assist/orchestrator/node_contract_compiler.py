@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from code_assist.orchestrator.models import PlanNode
-from code_assist.orchestrator.contract_compiler import infer_docs_as_tests_language
+from code_assist.orchestrator.contract_compiler import infer_docs_as_tests_language, is_docs_objective
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,11 @@ class ActionSpace:
     # Structured hint for downstream enforcement / UX (avoid parsing derivation_reason).
     # Examples: "default", "read_only", "docs_only"
     kind: str = "default"
+    # If non-empty, a patch must touch at least one of these prefixes (or exact file paths).
+    # This is used to encode "docs-ish must touch docs/" style constraints as data.
+    must_touch_any_of: list[str] = field(default_factory=list)
+    # Stable, human-facing violation message for must_touch_any_of (when set).
+    must_touch_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -66,7 +71,7 @@ def _safe_node_key(node_id: str) -> str:
     return safe[:80]
 
 
-def _render_node_contract_stub(*, node: PlanNode, safe_node: str) -> str:
+def _render_node_contract_stub(*, node: PlanNode, safe_node: str, action_space_tag: str | None) -> str:
     """
     Deterministic stub that is **non-failing by default**.
 
@@ -76,6 +81,9 @@ def _render_node_contract_stub(*, node: PlanNode, safe_node: str) -> str:
     - We still keep the contract structurally actionable via SpecLint + an invariant skeleton.
     """
     lines: list[str] = []
+    if action_space_tag:
+        lines.append(f"ACTION_SPACE: {action_space_tag}")
+        lines.append("")
     lines.extend(
         [
             "## Node (metadata)",
@@ -166,15 +174,17 @@ def _derive_action_space(
                 return ActionSpace(
                     allowed_prefixes=[],
                     can_modify_files=False,
-                    derivation_reason=f"Explicit ACTION_SPACE:read-only tag in contract",
+                    derivation_reason="Explicit ACTION_SPACE:read-only tag in contract",
                     kind="read_only",
                 )
             elif spec.lower() == "docs-only":
                 return ActionSpace(
                     allowed_prefixes=["docs/", "README.md"],
                     can_modify_files=True,
-                    derivation_reason=f"Explicit ACTION_SPACE:docs-only tag in contract",
+                    derivation_reason="Explicit ACTION_SPACE:docs-only tag in contract",
                     kind="docs_only",
+                    must_touch_any_of=["docs/", "README.md"],
+                    must_touch_message="Docs objective requires touching docs/ or README.md",
                 )
             else:
                 # Parse comma-separated prefixes
@@ -192,29 +202,8 @@ def _derive_action_space(
         return ActionSpace(
             allowed_prefixes=node_allowed_prefixes,
             can_modify_files=True,
-            derivation_reason=f"Derived from node.allowed_prefixes (planner-specified)",
+            derivation_reason="Derived from node.allowed_prefixes (planner-specified)",
             kind="default",
-        )
-    
-    # Derive from objective semantics (docs-only detection)
-    objective = (node.objective or "").strip().lower()
-    task_obj = (task_objective or "").strip().lower()
-    combined_obj = f"{objective} {task_obj}".lower()
-    
-    docs_keywords = [
-        "docs", "documentation", "readme", "changelog",
-        "cli.md", "agents.md", "config.md", "dashboard.md",
-    ]
-    is_docsish = any(kw in combined_obj for kw in docs_keywords)
-    
-    if is_docsish:
-        # For docs tasks, allow modifying repository docs (docs/), NOT orchestrator specs (spec/).
-        # spec/ is orchestrator/task metadata, docs/ is actual repository documentation.
-        return ActionSpace(
-            allowed_prefixes=["docs/", "README.md"],
-            can_modify_files=True,
-            derivation_reason=f"Derived from objective semantics: contains docs-related keywords (allows repo docs/, not orchestrator spec/)",
-            kind="docs_only",
         )
     
     # Derive from node_id for canonical retrieve nodes (ASI: search/retrieval is read-only)
@@ -239,6 +228,18 @@ def _derive_action_space(
             derivation_reason=f"Derived from node role: {node_role} (read-only role)",
             kind="read_only",
         )
+
+    # Docs-ish objectives should be constrained to docs-only when no explicit constraints exist.
+    docsish = is_docs_objective(task_objective or "") or is_docs_objective(node.objective or "")
+    if docsish:
+        return ActionSpace(
+            allowed_prefixes=["docs/", "README.md"],
+            can_modify_files=True,
+            derivation_reason="Derived from docs-ish objective (task/node)",
+            kind="docs_only",
+            must_touch_any_of=["docs/", "README.md"],
+            must_touch_message="Docs objective requires touching docs/ or README.md",
+        )
     
     # Default: allow all files (most permissive, but can be constrained by policy)
     return ActionSpace(
@@ -249,7 +250,7 @@ def _derive_action_space(
     )
 
 
-def derive_task_action_space(*, task_objective: str) -> ActionSpace:
+def derive_task_action_space(*, task_objective: str, contract_text: str = "") -> ActionSpace:
     """
     Derive a task-level action space when there is no node context.
 
@@ -258,7 +259,7 @@ def derive_task_action_space(*, task_objective: str) -> ActionSpace:
     minimal synthetic node and passing the task objective via `task_objective`.
     """
     synthetic = PlanNode(node_id="task", title="task", objective="")
-    return _derive_action_space(node=synthetic, contract_text="", task_objective=task_objective)
+    return _derive_action_space(node=synthetic, contract_text=contract_text or "", task_objective=task_objective)
 
 
 def derive_node_action_space(
@@ -328,7 +329,12 @@ def compile_node_contract(
         if node_has_contract_tags(obj):
             spec_path.write_text(obj.rstrip() + "\n", encoding="utf-8")
         else:
-            spec_path.write_text(_render_node_contract_stub(node=node, safe_node=safe_node), encoding="utf-8")
+            docsish = is_docs_objective(task_objective or "") or is_docs_objective(node.objective or "")
+            action_space_tag = "docs-only" if docsish else None
+            spec_path.write_text(
+                _render_node_contract_stub(node=node, safe_node=safe_node, action_space_tag=action_space_tag),
+                encoding="utf-8",
+            )
 
     # Parse tags to drive gate injection.
     has_acc = False
@@ -363,5 +369,3 @@ def compile_node_contract(
         docs_as_tests_language=lang,
         action_space=action_space,
     )
-
-

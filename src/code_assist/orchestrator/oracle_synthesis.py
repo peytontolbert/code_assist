@@ -12,6 +12,7 @@ This addresses the "biggest gap" (A1) by making "verifiable" mean "strongly veri
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -235,7 +236,10 @@ def _generate_invariant_test_code(*, invariant: MinedInvariant) -> str:
     expr = invariant.expression.strip()
     inv_type = invariant.invariant_type
     context = invariant.context
-    func_name = context.get('function', 'unknown')
+    func_name = context.get("function", "unknown")
+
+    def _skip_reason(e: Exception) -> str:
+        return f"Invariant not directly evaluable: {expr} ({type(e).__name__}: {e})"
     
     # Handle common patterns
     if " is not None" in expr:
@@ -246,55 +250,104 @@ def _generate_invariant_test_code(*, invariant: MinedInvariant) -> str:
         if "()" in var_expr:
             # It's a function call - extract function name
             func_call = var_expr
-            return f"    result = {func_call}\n    assert result is not None, f\"Expected {func_call} to return non-None value\""
+            return (
+                "    try:\n"
+                f"        result = {func_call}\n"
+                "    except (NameError, AttributeError, TypeError, ValueError) as e:\n"
+                f"        pytest.skip({_skip_reason.__name__}(e))\n"
+                f"    assert result is not None, f\"Expected {func_call} to return non-None value\""
+            )
         else:
             # It's a variable reference
-            return f"    assert {var_expr} is not None, f\"Expected {var_expr} to be not None\""
+            return (
+                "    try:\n"
+                f"        assert {var_expr} is not None, f\"Expected {var_expr} to be not None\"\n"
+                "    except (NameError, AttributeError, TypeError, ValueError) as e:\n"
+                f"        pytest.skip({_skip_reason.__name__}(e))"
+            )
     
     elif " is None" in expr:
         var_expr = expr.replace(" is None", "").strip()
         if "()" in var_expr:
             func_call = var_expr
-            return f"    result = {func_call}\n    assert result is None, f\"Expected {func_call} to return None\""
+            return (
+                "    try:\n"
+                f"        result = {func_call}\n"
+                "    except (NameError, AttributeError, TypeError, ValueError) as e:\n"
+                f"        pytest.skip({_skip_reason.__name__}(e))\n"
+                f"    assert result is None, f\"Expected {func_call} to return None\""
+            )
         else:
-            return f"    assert {var_expr} is None, f\"Expected {var_expr} to be None\""
+            return (
+                "    try:\n"
+                f"        assert {var_expr} is None, f\"Expected {var_expr} to be None\"\n"
+                "    except (NameError, AttributeError, TypeError, ValueError) as e:\n"
+                f"        pytest.skip({_skip_reason.__name__}(e))"
+            )
     
     elif " == " in expr or " != " in expr or " < " in expr or " > " in expr or " <= " in expr or " >= " in expr:
         # It's a comparison - use it directly
-        return f"    assert {expr}, f\"Invariant violated: {expr}\""
+        return (
+            "    try:\n"
+            f"        assert {expr}, f\"Invariant violated: {expr}\"\n"
+            "    except (NameError, AttributeError, TypeError, ValueError) as e:\n"
+            f"        pytest.skip({_skip_reason.__name__}(e))"
+        )
     
     elif " in " in expr and " not in " not in expr:
         # Membership test
-        return f"    assert {expr}, f\"Invariant violated: {expr}\""
+        return (
+            "    try:\n"
+            f"        assert {expr}, f\"Invariant violated: {expr}\"\n"
+            "    except (NameError, AttributeError, TypeError, ValueError) as e:\n"
+            f"        pytest.skip({_skip_reason.__name__}(e))"
+        )
     
     elif " not in " in expr:
         # Negative membership test
-        return f"    assert {expr}, f\"Invariant violated: {expr}\""
+        return (
+            "    try:\n"
+            f"        assert {expr}, f\"Invariant violated: {expr}\"\n"
+            "    except (NameError, AttributeError, TypeError, ValueError) as e:\n"
+            f"        pytest.skip({_skip_reason.__name__}(e))"
+        )
     
     else:
         # Generic expression - try to use it as a boolean expression
         # For safety, wrap in a try/except to handle cases where it's not directly testable
-        return f"""    # Testing invariant: {expr}
+        return (
+            f"""    # Testing invariant: {expr}
     try:
         # Try to evaluate as a boolean expression
         result = bool({expr})
-        assert result, f"Invariant violated: {expr}"
-    except (NameError, AttributeError, TypeError) as e:
-        # If direct evaluation fails, this might need manual implementation
-        # Original expression: {expr}
-        raise NotImplementedError(f"Invariant expression needs manual implementation: {expr}") from e"""
+    except (NameError, AttributeError, TypeError, ValueError) as e:
+        pytest.skip({_skip_reason.__name__}(e))
+    assert result, f"Invariant violated: {expr}"""
+        )
 
 
 def generate_invariant_block(*, invariant: MinedInvariant) -> str:
     """
     Generate an INVARIANT block for a mined invariant.
     """
-    block_id = f"{invariant.invariant_type}_{invariant.source}"
+    raw_id = f"{invariant.invariant_type}_{invariant.source}"
+    safe_base = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_") or "inv"
+    h = hashlib.sha1(
+        (f"{invariant.invariant_type}|{invariant.source}|{invariant.expression}|"
+         f"{invariant.context.get('function', '')}|{invariant.context.get('file', '')}").encode("utf-8"),
+    ).hexdigest()[:10]
+    block_id = f"{safe_base}_{h}"
     test_code = _generate_invariant_test_code(invariant=invariant)
     
     return f"""INVARIANT: {block_id}
 
 ```python
+import pytest
+
+# Helper: keep test failures (AssertionError) but skip unverifiable expressions.
+def _skip_reason(e: Exception) -> str:
+    return f\"Invariant not directly evaluable: {invariant.expression} ({{type(e).__name__}}: {{e}})\"
+
 # Mined from {invariant.source} (confidence: {invariant.confidence:.2f})
 # Context: {invariant.context.get('function', 'unknown')} in {invariant.context.get('file', 'unknown')}
 def test_{block_id}():

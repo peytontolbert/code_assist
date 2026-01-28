@@ -291,6 +291,41 @@ def compile_docs_as_tests(
     if lang not in {"python", "javascript"}:
         raise ValueError(f"Unsupported language: {language!r}")
 
+    # For Python tests, ensure repo-local `src/` is importable even when the package
+    # is not installed (common in CI / worktree sandboxes).
+    #
+    # Do this via conftest.py so we don't break `from __future__` imports inside
+    # generated snippets (future imports must appear first in a module).
+    if lang == "python":
+        conftest = (
+            "from __future__ import annotations\n\n"
+            "import sys\n"
+            "from pathlib import Path\n\n"
+            "def _ensure_src_on_path() -> None:\n"
+            "    # Prefer the current working directory when running pytest from a repo root.\n"
+            "    root = Path.cwd().resolve()\n"
+            "    src = (root / 'src').resolve()\n"
+            "    if src.exists() and src.is_dir():\n"
+            "        sp = str(src)\n"
+            "        if sp not in sys.path:\n"
+            "            sys.path.insert(0, sp)\n"
+            "        return\n"
+            "    # Fallback: walk upwards from the generated test directory.\n"
+            "    here = Path(__file__).resolve()\n"
+            "    for p in [here.parent, *here.parents]:\n"
+            "        src2 = (p / 'src').resolve()\n"
+            "        if src2.exists() and src2.is_dir():\n"
+            "            sp2 = str(src2)\n"
+            "            if sp2 not in sys.path:\n"
+            "                sys.path.insert(0, sp2)\n"
+            "            return\n\n"
+            "_ensure_src_on_path()\n"
+        )
+        conftest_path = out_dir / "conftest.py"
+        conftest_path.write_text(conftest, encoding="utf-8")
+        # NOTE: conftest.py is a support file (not a generated test), so keep it out of
+        # generated_files to preserve the meaning of "generated test files".
+
     for b in blocks_sorted:
         safe_id = re.sub(r"[^A-Za-z0-9_]+", "_", b.block_id).strip("_") or "spec"
         fname = f"test_{b.tag.lower()}_{safe_id}.py" if lang == "python" else f"test_{b.tag.lower()}_{safe_id}.test.js"

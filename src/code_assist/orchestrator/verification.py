@@ -4,7 +4,6 @@ import glob
 import json
 import os
 import platform
-import signal
 import shutil
 import subprocess
 import time
@@ -27,19 +26,27 @@ from code_assist.orchestrator.red_team_swarm import (
 )
 from code_assist.orchestrator.spec_lint import run_spec_lint
 from code_assist.orchestrator.oracle_confidence import compute_coverage_actual
-from code_assist.orchestrator.parallel_execution import execute_parallel_batches
 from code_assist.orchestrator.metrics import get_metrics_collector
 from code_assist.orchestrator.envcapsule import write_envcapsule
 from code_assist.orchestrator.policy import PolicyEngine, PolicyError
 from code_assist.orchestrator.regulatory_templates import load_regulatory_template
 from code_assist.orchestrator.redaction import redact_json, redact_text
 from code_assist.orchestrator.mutation import apply_mutation, enumerate_mutations
+from code_assist.orchestrator.blackboard_store import SQLiteBlackboardStore
+from code_assist.orchestrator.blackboard_models import ArtifactType, KnowledgeSource
 
 
 class VerificationRunner:
-    def __init__(self, artifacts_dir: Path, *, policy: PolicyEngine | None = None):
+    def __init__(
+        self,
+        artifacts_dir: Path,
+        *,
+        policy: PolicyEngine | None = None,
+        blackboard: SQLiteBlackboardStore | None = None,
+    ):
         self.artifacts_dir = artifacts_dir
         self.policy = policy
+        self.blackboard = blackboard
 
     def _safe_key(self, s: str) -> str:
         out = []
@@ -50,6 +57,75 @@ class VerificationRunner:
                 out.append("_")
         safe = "".join(out).strip("._-") or "x"
         return safe[:80]
+
+    def _coverage_tool_available(self, *, python_cmd: str, cwd: Path, env: dict[str, str], sandbox: SandboxSpec | None) -> bool:
+        """
+        Best-effort check for coverage.py availability in the environment that will run tests.
+
+        We only attempt this for local execution. For docker sandboxes, the repo is run inside the
+        container and host artifacts are not mounted, so we skip code-coverage collection.
+        """
+        if sandbox is not None and sandbox.type == "docker":
+            return False
+        try:
+            p = subprocess.run(
+                [python_cmd, "-c", "import coverage; import sys; sys.exit(0)"],
+                cwd=str(cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            return p.returncode == 0
+        except Exception:
+            return False
+
+    def _maybe_wrap_pytest_with_coverage(
+        self,
+        *,
+        cmd: list[str],
+        env: dict[str, str],
+        python_cmd: str,
+        coverage_dir: Path,
+        enabled: bool,
+        available: bool,
+        sandbox: SandboxSpec | None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """
+        If configured, wrap pytest invocations under coverage.py.
+
+        - Uses coverage.py directly (no pytest-cov plugin required).
+        - Uses --parallel-mode so multiple pytest gates can be combined later.
+        """
+        if not enabled or not available:
+            return cmd, env
+        if sandbox is not None and sandbox.type == "docker":
+            return cmd, env
+        if not cmd:
+            return cmd, env
+        is_pytest = False
+        pytest_args: list[str] = []
+        # "pytest ..."
+        if cmd[0] == "pytest":
+            is_pytest = True
+            pytest_args = list(cmd[1:])
+        # "python -m pytest ..."
+        elif cmd[0] == "python" and len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] == "pytest":
+            is_pytest = True
+            pytest_args = list(cmd[3:])
+        # "<python> -m pytest ..."
+        elif len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] == "pytest" and ("python" in Path(cmd[0]).name):
+            is_pytest = True
+            pytest_args = list(cmd[3:])
+        if not is_pytest:
+            return cmd, env
+
+        coverage_dir.mkdir(parents=True, exist_ok=True)
+        e2 = dict(env)
+        # Base name for parallel-mode data files.
+        e2["COVERAGE_FILE"] = str((coverage_dir / ".coverage").resolve())
+        wrapped = [python_cmd, "-m", "coverage", "run", "--parallel-mode", "-m", "pytest", *pytest_args]
+        return wrapped, e2
 
     def _build_docker_cmd(
         self,
@@ -166,6 +242,7 @@ class VerificationRunner:
         profile: VerifyProfile | None = None,
         suite_deadline_ts: float | None = None,
         lvs: dict[str, object] | None = None,
+        coverage_ctx: dict[str, object] | None = None,
     ) -> tuple[list[GateResult], list[str], list[str], Optional[str]]:
         """
         Shared runner for setup steps and gates.
@@ -195,6 +272,7 @@ class VerificationRunner:
                 profile=profile,
                 suite_deadline_ts=suite_deadline_ts,
                 lvs=lvs,
+                coverage_ctx=coverage_ctx,
             )
         
         # Priority 2.2: Parallel gate execution (for gates only, opt-in)
@@ -212,6 +290,7 @@ class VerificationRunner:
             profile=profile,
             suite_deadline_ts=suite_deadline_ts,
             lvs=lvs,
+            coverage_ctx=coverage_ctx,
         )
 
     def _run_steps_sequential(
@@ -228,6 +307,7 @@ class VerificationRunner:
         profile: VerifyProfile | None = None,
         suite_deadline_ts: float | None = None,
         lvs: dict[str, object] | None = None,
+        coverage_ctx: dict[str, object] | None = None,
     ) -> tuple[list[GateResult], list[str], list[str], Optional[str]]:
         """
         Sequential execution (original implementation).
@@ -251,14 +331,19 @@ class VerificationRunner:
                 try:
                     stable_passes = int(lvs.get("stable_passes", 0) or 0)
                     stable_required = int(lvs.get("stable_passes_before_soak", 1) or 1)
-                    coverage_budget = lvs.get("oracle_coverage_budget")
+                    coverage_budget = lvs.get("oracle_coverage")
                     confidence_min = float(lvs.get("oracle_confidence_minimum_required", 0.0) or 0.0)
                     last_failed = set(lvs.get("last_failed_gates") or [])
                     gate_stats = lvs.get("gate_stats") if isinstance(lvs.get("gate_stats"), dict) else {}
 
                     coverage = None
                     if coverage_budget is not None or confidence_min > 0.0:
-                        coverage = compute_coverage_actual(artifacts_dir=self.artifacts_dir, task_id=task_id, run_key=run_key)
+                        coverage = compute_coverage_actual(
+                            artifacts_dir=self.artifacts_dir,
+                            task_id=task_id,
+                            run_key=run_key,
+                            critical_module_globs=None,
+                        )
 
                     remaining_s = None
                     if suite_deadline_ts is not None:
@@ -3160,6 +3245,7 @@ class VerificationRunner:
             # pre-existing lint debt in unrelated files.
             only_globs = list(getattr(step, "only_if_changed_globs", []) or [])
             skip_if_no_match = bool(getattr(step, "skip_if_no_changed_match", False))
+            matched_changed: list[str] = []
             if only_globs and skip_if_no_match:
                 changed: list[str] = []
                 try:
@@ -3179,16 +3265,14 @@ class VerificationRunner:
                 except Exception:
                     changed = []
 
-                matched = False
                 for rel in changed:
                     try:
                         if any(Path(rel).match(g) for g in only_globs):
-                            matched = True
-                            break
+                            matched_changed.append(rel)
                     except Exception:
                         continue
 
-                if not matched:
+                if not matched_changed:
                     log_path.write_text(
                         redact_text(
                             f"$ {' '.join(cmd)}\n\nSKIPPED: no changed files matched only_if_changed_globs={only_globs} (changed={len(changed)})\n"
@@ -3206,6 +3290,20 @@ class VerificationRunner:
                     )
                     log_refs.append(str(log_path))
                     continue
+
+                # If we're running a Ruff gate and the profile is configured to run only when matching
+                # files change, scope Ruff to just the matched changed files. This prevents repo-wide
+                # format/lint debt (unrelated to the current change) from blocking progress.
+                #
+                # Typical profiles use `ruff ... .`; replace the trailing "." with the matched file list.
+                try:
+                    if cmd and cmd[0] == "ruff" and cmd[-1] == ".":
+                        # Deterministic ordering; cap to avoid pathological argv sizes.
+                        files = sorted(set(str(x) for x in matched_changed if x))
+                        if files:
+                            cmd = list(cmd[:-1]) + files[:200]
+                except Exception:
+                    pass
 
             start = time.time()
             try:
@@ -3229,7 +3327,28 @@ class VerificationRunner:
                                 step_env["PYTHONPATH"] = cwd_s + os.pathsep + cur
                     except Exception:
                         pass
-                proc = self._run_cmd(cmd=cmd, cwd=cwd, env=step_env, timeout_seconds=timeout_seconds, sandbox=sandbox)
+                # Optional code coverage: wrap pytest under coverage.py when enabled and available.
+                cmd_to_run = cmd
+                env_to_run = step_env
+                try:
+                    if coverage_ctx is not None and isinstance(coverage_ctx, dict):
+                        enabled = bool(coverage_ctx.get("enabled", False))
+                        available = bool(coverage_ctx.get("available", False))
+                        python_cmd = str(coverage_ctx.get("python_cmd") or "python")
+                        cov_dir = Path(str(coverage_ctx.get("coverage_dir") or "")).resolve()
+                        cmd_to_run, env_to_run = self._maybe_wrap_pytest_with_coverage(
+                            cmd=cmd_to_run,
+                            env=env_to_run,
+                            python_cmd=python_cmd,
+                            coverage_dir=cov_dir,
+                            enabled=enabled,
+                            available=available,
+                            sandbox=sandbox,
+                        )
+                except Exception:
+                    cmd_to_run = cmd
+                    env_to_run = step_env
+                proc = self._run_cmd(cmd=cmd_to_run, cwd=cwd, env=env_to_run, timeout_seconds=timeout_seconds, sandbox=sandbox)
             except FileNotFoundError as e:
                 if sandbox is not None and sandbox.skip_if_missing:
                     log_path.write_text(
@@ -3294,7 +3413,12 @@ class VerificationRunner:
             oracle_note = ""
             if oracle_artifacts:
                 oracle_note = "\nORACLE_ARTIFACTS:\n" + "\n".join(f"- {p}" for p in oracle_artifacts) + "\n"
-            log_text = f"$ {' '.join(cmd)}\n{oracle_note}\nSTDOUT:\n{proc.stdout}\n\nSTDERR:\n{proc.stderr}\n"
+            # Log the executed command (may be instrumented for coverage).
+            try:
+                executed_cmd = cmd_to_run  # type: ignore[name-defined]
+            except Exception:
+                executed_cmd = cmd
+            log_text = f"$ {' '.join(executed_cmd)}\n{oracle_note}\nSTDOUT:\n{proc.stdout}\n\nSTDERR:\n{proc.stderr}\n"
             log_path.write_text(redact_text(log_text), encoding="utf-8")
 
             status = "PASS" if proc.returncode == 0 else "FAIL"
@@ -3603,6 +3727,7 @@ class VerificationRunner:
         run_key: str = "run",
         lvs: dict[str, object] | None = None,
         suite_timeout_seconds: int | None = None,
+        oracle_coverage_settings: dict[str, object] | None = None,
     ) -> Verdict:
         safe_run = self._safe_key(run_key)
         setup_dir = self.artifacts_dir / task_id / "setup" / safe_run
@@ -3623,6 +3748,32 @@ class VerificationRunner:
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         if extra_env:
             env.update({str(k): str(v) for k, v in extra_env.items()})
+
+        # Optional code coverage (line coverage) when oracle_coverage.coverage_threshold is configured.
+        # This is best-effort and never blocks verification execution; enforcement happens later
+        # (PASS can be downgraded by policy).
+        coverage_ctx: dict[str, object] | None = None
+        try:
+            thr = None
+            if isinstance(oracle_coverage_settings, dict):
+                thr = oracle_coverage_settings.get("coverage_threshold")
+            coverage_enabled = thr is not None
+            coverage_dir = (self.artifacts_dir / task_id / "coverage" / safe_run).resolve()
+            python_cmd = "python"
+            # Prefer a python command that is likely to exist in the verify environment.
+            try:
+                python_cmd = str(env.get("CODE_ASSIST_PYTHON") or "python")
+            except Exception:
+                python_cmd = "python"
+            coverage_available = self._coverage_tool_available(python_cmd=python_cmd, cwd=cwd, env=env, sandbox=sandbox) if coverage_enabled else False
+            coverage_ctx = {
+                "enabled": bool(coverage_enabled),
+                "available": bool(coverage_available),
+                "python_cmd": str(python_cmd),
+                "coverage_dir": str(coverage_dir),
+            }
+        except Exception:
+            coverage_ctx = None
 
         # Preflight: run setup-free gates (currently: spec_lint) BEFORE running setup.
         #
@@ -3669,6 +3820,7 @@ class VerificationRunner:
                 profile=profile,
                 suite_deadline_ts=suite_deadline_ts,
                 lvs=lvs,
+                coverage_ctx=coverage_ctx,
             )
             gate_results.extend(pre_results)
             log_refs.extend(pre_log_refs)
@@ -3699,6 +3851,7 @@ class VerificationRunner:
                     profile=profile,
                     suite_deadline_ts=suite_deadline_ts,
                     lvs=None,
+                    coverage_ctx=coverage_ctx,
                 )
                 log_refs.extend(setup_log_refs)
                 if setup_failed:
@@ -3720,12 +3873,27 @@ class VerificationRunner:
                     profile=profile,
                     suite_deadline_ts=suite_deadline_ts,
                     lvs=lvs,
+                    coverage_ctx=coverage_ctx,
                 )
                 gate_results.extend(more_results)
                 log_refs.extend(gate_log_refs)
                 failed_gates.extend(gate_failed)
                 if primary_error is None and gate_primary is not None:
                     primary_error = gate_primary
+
+        # Finalize coverage artifacts (combine + xml) for this run (best-effort).
+        try:
+            if coverage_ctx is not None and bool(coverage_ctx.get("enabled")) and bool(coverage_ctx.get("available")):
+                cov_dir = Path(str(coverage_ctx.get("coverage_dir") or "")).resolve()
+                py = str(coverage_ctx.get("python_cmd") or "python")
+                if cov_dir.exists() and cov_dir.is_dir():
+                    # Only attempt if we have parallel-mode data files.
+                    data_files = list(cov_dir.glob(".coverage.*"))
+                    if data_files:
+                        subprocess.run([py, "-m", "coverage", "combine"], cwd=str(cov_dir), env=env, capture_output=True, text=True, timeout=60)
+                        subprocess.run([py, "-m", "coverage", "xml", "-o", "coverage.xml"], cwd=str(cov_dir), env=env, capture_output=True, text=True, timeout=60)
+        except Exception:
+            pass
 
         # Replay metadata + helper script (best-effort): makes this verification run re-executable.
         replay_path: str | None = None
@@ -3800,6 +3968,69 @@ class VerificationRunner:
             )
         except Exception:
             pass
+
+        # Blackboard dual-write (best-effort).
+        if self.blackboard is not None:
+            try:
+                # Verdict artifact
+                verdict_artifact_id = self.blackboard.upsert(
+                    artifact_type=ArtifactType.verdict,
+                    task_id=task_id,
+                    node_id=None,
+                    artifact_key=str(safe_run),
+                    knowledge_source=KnowledgeSource.verifier,
+                    status="complete",
+                    path=str(verdict_path),
+                    tags=[f"run:{safe_run}", f"status:{verdict.status}"],
+                    searchable_text=str(verdict.primary_error or "")[:2000] if verdict.primary_error else None,
+                    indexed_fields={
+                        "run_key": str(run_key),
+                        "safe_run": str(safe_run),
+                        "status": str(verdict.status),
+                    },
+                    content={
+                        "status": verdict.status,
+                        "failed_gates": list(verdict.failed_gates or []),
+                        "primary_error": verdict.primary_error,
+                        "log_refs": list(verdict.log_refs or []),
+                        "envcapsule_path": getattr(verdict, "envcapsule_path", None),
+                        "replay_path": getattr(verdict, "replay_path", None),
+                    },
+                )
+
+                # Minimal oracle_output artifacts for each gate result (including cmd gates).
+                for gr in list(verdict.gate_results or []):
+                    try:
+                        self.blackboard.upsert(
+                            artifact_type=ArtifactType.oracle_output,
+                            task_id=task_id,
+                            node_id=None,
+                            artifact_key=f"{safe_run}:{gr.name}",
+                            knowledge_source=KnowledgeSource.verifier,
+                            status="complete",
+                            path=str(gr.log_path),
+                            tags=[f"run:{safe_run}", f"gate:{gr.name}", f"status:{gr.status}"],
+                            searchable_text=None,
+                            indexed_fields={
+                                "run_key": str(run_key),
+                                "safe_run": str(safe_run),
+                                "gate_name": str(gr.name),
+                                "gate_status": str(gr.status),
+                                "return_code": int(gr.return_code),
+                            },
+                            content={
+                                "gate_name": gr.name,
+                                "status": gr.status,
+                                "return_code": int(gr.return_code),
+                                "duration_ms": int(gr.duration_ms),
+                                "log_path": str(gr.log_path),
+                            },
+                            references=[verdict_artifact_id],
+                        )
+                    except Exception:
+                        continue
+            except Exception:
+                pass
         return verdict
 
     def _run_steps_parallel(
@@ -3816,6 +4047,7 @@ class VerificationRunner:
         profile: VerifyProfile | None = None,
         suite_deadline_ts: float | None = None,
         lvs: dict[str, object] | None = None,
+        coverage_ctx: dict[str, object] | None = None,
     ) -> tuple[list[GateResult], list[str], list[str], Optional[str]]:
         """
         Priority 2.2: Parallel gate execution (experimental, opt-in).
@@ -3841,7 +4073,6 @@ class VerificationRunner:
         
         # For now, run gates in parallel batches (assuming independence)
         # Future: use dependency graph from parallel_execution module
-        from concurrent.futures import ThreadPoolExecutor, as_completed
         
         def run_single_step(step: object) -> tuple[GateResult, list[str], Optional[str]]:
             """Run a single step and return result."""
@@ -3860,6 +4091,7 @@ class VerificationRunner:
                 profile=profile,
                 suite_deadline_ts=suite_deadline_ts,
                 lvs=lvs,
+                coverage_ctx=coverage_ctx,
             )
         
         # For safety, use sequential execution for now
@@ -3877,6 +4109,7 @@ class VerificationRunner:
             profile=profile,
             suite_deadline_ts=suite_deadline_ts,
             lvs=lvs,
+            coverage_ctx=coverage_ctx,
         )
 
 

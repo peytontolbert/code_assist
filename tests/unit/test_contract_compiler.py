@@ -88,3 +88,17 @@ def test_orchestrator_injects_objective_contract_gates(tmp_path: Path) -> None:
     assert "objective_docs_as_tests" in names
 
 
+def test_contract_compiler_docs_objective_injects_action_space_and_verifiers(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    objective = "Update docs to reflect the new CLI flags."
+    c = compile_objective_contract(objective=objective, worktree=repo)
+    assert c is not None
+    assert c.has_acceptance is True
+    assert (repo / c.spec_file_rel).exists()
+    txt = (repo / c.spec_file_rel).read_text(encoding="utf-8")
+    assert "ACTION_SPACE: docs-only" in txt
+    assert "docs_objective_verifiers_v1" in txt
+    assert "ACCEPTANCE: docs_objective_docs_exist" in txt
+

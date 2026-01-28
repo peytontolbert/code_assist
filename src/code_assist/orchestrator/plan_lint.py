@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from code_assist.orchestrator.models import PlanNode, Task, TaskPlan
+from code_assist.orchestrator.models import Task, TaskPlan
 
 
 @dataclass(frozen=True)
@@ -35,7 +35,7 @@ def _load_profile_json(*, profiles_dir: Path, name: str) -> dict[str, Any] | Non
         return None
 
 
-def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResult:
+def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path, policy: dict[str, Any] | None = None) -> PlanLintResult:
     """
     Plan guardrails (best-effort). Goal: catch "thin / vague / unconstrained" plans early,
     before execution time is wasted.
@@ -75,7 +75,8 @@ def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResu
     canonical_ids = {"retrieve", "implement", "finalize"}
     notes_blob = "\n".join([x for x in (plan.notes or []) if isinstance(x, str)])
     is_autogen = "Default deterministic 3-node plan" in notes_blob or "code_assist:auto_plan" in notes_blob
-    if is_autogen or any(nid in canonical_ids for nid in node_ids):
+    require_canonical = bool((policy or {}).get("require_canonical_nodes", True))
+    if require_canonical and (is_autogen or any(nid in canonical_ids for nid in node_ids)):
         missing = sorted(canonical_ids - node_ids)
         if missing:
             err(
@@ -83,7 +84,8 @@ def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResu
                 f"Plan is missing canonical nodes required by the execution contract: {missing}",
             )
 
-    if len(plan.nodes) > 25:
+    max_nodes = int((policy or {}).get("max_nodes", 25))
+    if len(plan.nodes) > max_nodes:
         warn("too_many_nodes", f"Plan has many nodes ({len(plan.nodes)}); consider collapsing to reduce coordination overhead")
 
     # Verify profiles exist and are non-empty (for non-docs tasks).
@@ -118,7 +120,8 @@ def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResu
                 err("unknown_verify_profile", f"Node verify_profile {vp!r} not found/invalid in profiles dir", node_id=nid)
             else:
                 # no_gates is only allowed for the canonical retrieve node.
-                if vp == "no_gates" and n.node_id != "retrieve":
+                allow_no_gates = bool((policy or {}).get("allow_no_gates_for_non_retrieve", False))
+                if vp == "no_gates" and n.node_id != "retrieve" and not allow_no_gates:
                     err("no_gates_not_allowed", "no_gates is only allowed for the 'retrieve' node", node_id=nid)
                 # Empty profiles are suspicious (but no_gates for retrieve is explicitly allowed).
                 if has is False and not (vp == "no_gates" and n.node_id == "retrieve"):
@@ -135,7 +138,8 @@ def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResu
         # Contract boundaries (allowed_prefixes) reduce drift/mis-edits.
         # NOTE: Action space should be derived from node contracts, not hardcoded here.
         # This is a temporary check until contract compiler derives action space.
-        if task_type in {"bugfix", "feature"} and not (n.allowed_prefixes or []):
+        require_allowed_prefixes = bool((policy or {}).get("require_allowed_prefixes", True))
+        if require_allowed_prefixes and task_type in {"bugfix", "feature"} and not (n.allowed_prefixes or []):
             warn("missing_allowed_prefixes", "Consider setting allowed_prefixes for this node to constrain edits", node_id=nid)
 
         # Nonsense heuristic: objectives that are too generic.
@@ -145,5 +149,4 @@ def lint_plan(*, task: Task, plan: TaskPlan, profiles_dir: Path) -> PlanLintResu
 
     ok = len(errors) == 0
     return PlanLintResult(ok=ok, errors=errors, warnings=warnings, questions=questions)
-
 

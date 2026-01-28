@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
 
 def safe_key(s: str) -> str:
@@ -24,6 +25,13 @@ class OracleCoverageActual:
     golden_trace_cases: int = 0
     differential_cases: int = 0
     fuzz_iterations: int = 0
+    # Optional code coverage (line coverage in [0,1]) when a coverage report is available.
+    line_coverage: float | None = None
+    # Optional coverage for configured "critical modules" (line coverage in [0,1]).
+    critical_line_coverage: float | None = None
+    # Debug metadata for coverage parsing (best-effort).
+    coverage_report_path: str | None = None
+    critical_files_matched: int = 0
 
     def model_dump(self) -> dict[str, Any]:
         return {
@@ -32,6 +40,10 @@ class OracleCoverageActual:
             "golden_trace_cases": int(self.golden_trace_cases),
             "differential_cases": int(self.differential_cases),
             "fuzz_iterations": int(self.fuzz_iterations),
+            "line_coverage": (float(self.line_coverage) if self.line_coverage is not None else None),
+            "critical_line_coverage": (float(self.critical_line_coverage) if self.critical_line_coverage is not None else None),
+            "coverage_report_path": (str(self.coverage_report_path) if self.coverage_report_path else None),
+            "critical_files_matched": int(self.critical_files_matched),
         }
 
 
@@ -67,7 +79,73 @@ def _oracle_dir(*, artifacts_dir: Path, task_id: str, oracle_type: str, gate_nam
     return (artifacts_dir / task_id / "oracle" / oracle_type / gate_name).resolve()
 
 
-def compute_coverage_actual(*, artifacts_dir: Path, task_id: str, run_key: str) -> OracleCoverageActual:
+def _parse_coverage_xml(*, xml_path: Path, critical_globs: list[str] | None = None) -> tuple[float | None, float | None, int]:
+    """
+    Parse a Cobertura-style coverage XML (as produced by coverage.py / pytest-cov).
+
+    Returns:
+      (overall_line_coverage, critical_line_coverage, critical_files_matched)
+    where line coverage values are in [0,1] or None if unavailable.
+    """
+    try:
+        if not xml_path.exists() or not xml_path.is_file():
+            return None, None, 0
+        root = ET.fromstring(xml_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None, None, 0
+
+    overall: float | None = None
+    try:
+        # coverage.py writes <coverage line-rate="0.76" ...>
+        lr = root.attrib.get("line-rate")
+        if lr is not None:
+            overall = float(lr)
+    except Exception:
+        overall = None
+
+    globs = [str(g).strip() for g in (critical_globs or []) if str(g).strip()]
+    if not globs:
+        return overall, None, 0
+
+    # Compute critical coverage by summing covered/valid lines for matching files.
+    import fnmatch
+
+    total_valid = 0
+    total_covered = 0
+    matched_files: set[str] = set()
+    # coverage.py structure: packages/package/classes/class filename="..."
+    for cls in root.findall(".//class"):
+        try:
+            filename = str(cls.attrib.get("filename") or "").replace("\\", "/")
+        except Exception:
+            filename = ""
+        if not filename:
+            continue
+        if not any(fnmatch.fnmatch(filename, g) for g in globs):
+            continue
+        matched_files.add(filename)
+        # Lines are under <lines><line number=".." hits=".."/></lines>
+        for ln in cls.findall(".//lines/line"):
+            try:
+                hits = int(ln.attrib.get("hits") or 0)
+            except Exception:
+                hits = 0
+            total_valid += 1
+            if hits > 0:
+                total_covered += 1
+
+    if total_valid <= 0:
+        return overall, None, len(matched_files)
+    return overall, float(total_covered) / float(total_valid), len(matched_files)
+
+
+def compute_coverage_actual(
+    *,
+    artifacts_dir: Path,
+    task_id: str,
+    run_key: str,
+    critical_module_globs: list[str] | None = None,
+) -> OracleCoverageActual:
     run = safe_key(run_key)
 
     acc = 0
@@ -125,12 +203,21 @@ def compute_coverage_actual(*, artifacts_dir: Path, task_id: str, run_key: str) 
             continue
         fuzz_iters += int(run_obj.get("iterations") or 0)
 
+    # Optional code coverage: look for coverage.xml generated under artifacts.
+    cov_xml = (artifacts_dir / task_id / "coverage" / run / "coverage.xml").resolve()
+    overall_cov, critical_cov, critical_files = _parse_coverage_xml(xml_path=cov_xml, critical_globs=critical_module_globs)
+    report_path = str(cov_xml) if cov_xml.exists() else None
+
     return OracleCoverageActual(
         acceptance_blocks=acc,
         invariant_blocks=inv,
         golden_trace_cases=gt_cases,
         differential_cases=diff_cases,
         fuzz_iterations=fuzz_iters,
+        line_coverage=overall_cov,
+        critical_line_coverage=critical_cov,
+        coverage_report_path=report_path,
+        critical_files_matched=int(critical_files),
     )
 
 

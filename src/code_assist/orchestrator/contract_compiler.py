@@ -11,6 +11,18 @@ from code_assist.orchestrator.oracle_synthesis import (
     MinedInvariant,
 )
 
+_DOCS_KEYWORDS = [
+    "docs",
+    "documentation",
+    "readme",
+    "changelog",
+    "cli.md",
+    "agents.md",
+    "config.md",
+    "dashboard.md",
+]
+
+_DOCS_ACCEPTANCE_SENTINEL = "docs_objective_verifiers_v1"
 
 @dataclass(frozen=True)
 class ObjectiveContract:
@@ -59,6 +71,144 @@ def infer_docs_as_tests_language(objective: str) -> str:
         return "javascript"
     return "python"
 
+def is_docs_objective(objective: str) -> bool:
+    obj = (objective or "").lower()
+    return any(n in obj for n in _DOCS_KEYWORDS)
+
+def _render_docs_objective_acceptance_blocks() -> str:
+    """
+    Emit deterministic ACCEPTANCE blocks that verify repository docs against code.
+    These blocks are designed to be repo-agnostic and run under docs_as_tests.
+    """
+    return "\n".join(
+        [
+            f"## Docs Objective Verifiers ({_DOCS_ACCEPTANCE_SENTINEL})",
+            "",
+            "ACCEPTANCE: docs_objective_docs_exist",
+            "```python",
+            "from pathlib import Path",
+            "",
+            "def test_docs_objective_docs_exist() -> None:",
+            "    docs_dir = Path('docs')",
+            "    readme = Path('README.md')",
+            "    has_docs_dir = docs_dir.exists() and any(docs_dir.rglob('*.md'))",
+            "    has_readme = readme.exists()",
+            "    assert has_docs_dir or has_readme, 'Docs objective requires docs/ or README.md'",
+            "```",
+            "",
+            "ACCEPTANCE: docs_objective_python_examples_parse",
+            "```python",
+            "from pathlib import Path",
+            "import ast",
+            "import re",
+            "",
+            "def _iter_doc_files() -> list[Path]:",
+            "    docs_dir = Path('docs')",
+            "    files: list[Path] = []",
+            "    if docs_dir.exists():",
+            "        files.extend([p for p in docs_dir.rglob('*.md') if p.is_file()])",
+            "    readme = Path('README.md')",
+            "    if readme.exists():",
+            "        files.append(readme)",
+            "    return files",
+            "",
+            "def _extract_python_blocks(text: str) -> list[str]:",
+            "    blocks: list[str] = []",
+            "    fence = re.compile(r\"```python\\s*(.*?)```\", re.DOTALL | re.IGNORECASE)",
+            "    for m in fence.finditer(text or ''):",
+            "        blocks.append(m.group(1).strip())",
+            "    return [b for b in blocks if b]",
+            "",
+            "def test_docs_objective_python_examples_parse() -> None:",
+            "    blocks: list[str] = []",
+            "    for p in _iter_doc_files():",
+            "        blocks.extend(_extract_python_blocks(p.read_text(encoding='utf-8')))",
+            "    for i, code in enumerate(blocks):",
+            "        try:",
+            "            ast.parse(code)",
+            "        except SyntaxError as e:",
+            "            raise AssertionError(f'Invalid python example #{i + 1}: {e}')",
+            "```",
+            "",
+            "ACCEPTANCE: docs_objective_referenced_symbols_exist",
+            "```python",
+            "from pathlib import Path",
+            "import importlib",
+            "import re",
+            "",
+            "def _iter_doc_files() -> list[Path]:",
+            "    docs_dir = Path('docs')",
+            "    files: list[Path] = []",
+            "    if docs_dir.exists():",
+            "        files.extend([p for p in docs_dir.rglob('*.md') if p.is_file()])",
+            "    readme = Path('README.md')",
+            "    if readme.exists():",
+            "        files.append(readme)",
+            "    return files",
+            "",
+            "def _package_prefixes() -> list[str]:",
+            "    src = Path('src')",
+            "    if not src.exists():",
+            "        return []",
+            "    out: list[str] = []",
+            "    for p in src.iterdir():",
+            "        if p.is_dir() and (p / '__init__.py').exists():",
+            "            out.append(p.name)",
+            "    return out",
+            "",
+            "def _iter_symbols(text: str, prefixes: list[str]) -> list[str]:",
+            "    if not prefixes:",
+            "        return []",
+            "    pref = '|'.join(re.escape(p) for p in prefixes)",
+            "    pat = re.compile(rf\"\\b(?:{pref})(?:\\.[A-Za-z_][A-Za-z0-9_]*)+\\b\")",
+            "    return sorted(set(pat.findall(text or '')))",
+            "",
+            "def _import_symbol(sym: str) -> None:",
+            "    parts = sym.split('.')",
+            "    for i in range(len(parts), 0, -1):",
+            "        mod_name = '.'.join(parts[:i])",
+            "        try:",
+            "            mod = importlib.import_module(mod_name)",
+            "        except Exception:",
+            "            continue",
+            "        if i == len(parts):",
+            "            return",
+            "        obj = mod",
+            "        ok = True",
+            "        for attr in parts[i:]:",
+            "            if not hasattr(obj, attr):",
+            "                ok = False",
+            "                break",
+            "            obj = getattr(obj, attr)",
+            "        if ok:",
+            "            return",
+            "    raise AssertionError(f'Documented symbol not importable: {sym}')",
+            "",
+            "def test_docs_objective_referenced_symbols_exist() -> None:",
+            "    prefixes = _package_prefixes()",
+            "    if not prefixes:",
+            "        return",
+            "    symbols: list[str] = []",
+            "    for p in _iter_doc_files():",
+            "        symbols.extend(_iter_symbols(p.read_text(encoding='utf-8'), prefixes))",
+            "    for sym in sorted(set(symbols)):",
+            "        _import_symbol(sym)",
+            "```",
+            "",
+            "## Edge cases (table)",
+            "",
+            "| case | docs present | readme present | expectation | notes |",
+            "| ---- | ------------ | -------------- | ----------- | ----- |",
+            "| 1 | yes | no | pass | docs/ contains at least one .md |",
+            "| 2 | no | yes | pass | README.md exists |",
+            "| 3 | no | no | fail | docs objective requires docs/ or README.md |",
+            "",
+            "## Threat model",
+            "",
+            "None.",
+            "",
+        ]
+    ).rstrip() + "\n"
 
 def compile_objective_contract(
     *,
@@ -133,16 +283,27 @@ def compile_objective_contract(
             for claim in subclaims:
                 contract_text += f"- **{claim.subclaim_id}**: {claim.description} (oracle: {claim.oracle_type}, confidence: {claim.confidence:.2f})\n"
             contract_text += "\n"
-    
+
+    # Docs objective: emit explicit action space + verifiers (contract-driven).
+    docs_updated = False
+    if is_docs_objective(obj):
+        if "ACTION_SPACE:" not in contract_text:
+            contract_text = f"ACTION_SPACE: docs-only\n\n{contract_text}"
+            docs_updated = True
+        if _DOCS_ACCEPTANCE_SENTINEL not in contract_text:
+            contract_text += "\n" + _render_docs_objective_acceptance_blocks()
+            docs_updated = True
+
     # Store the enhanced contract (write-once for core content, but allow oracle synthesis enhancements)
     # Ensure final newline for stable diffs/logging.
-    if not spec_path.exists() or should_enhance:
+    should_write = (not spec_path.exists()) or should_enhance or docs_updated
+    if should_write:
         spec_path.write_text(contract_text.rstrip() + "\n", encoding="utf-8")
 
     # Parse tags from the final contract text (may include oracle synthesis enhancements)
     has_acc = False
     has_inv = False
-    final_contract_text = contract_text if spec_path.exists() and not should_enhance else contract_text
+    final_contract_text = contract_text
     for ln in final_contract_text.splitlines():
         m = _TAG_RE.match(ln)
         if not m:
@@ -212,5 +373,3 @@ def render_contract_stub(*, objective: str) -> str:
             "",
         ]
     ).rstrip() + "\n"
-
-

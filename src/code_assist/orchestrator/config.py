@@ -33,12 +33,20 @@ class HFLocalSettings(BaseModel):
     cache_dir: str = "/data/checkpoints"
     local_files_only: bool = True
     device: str | None = None  # "cpu" | "cuda" | "auto"
+    # Optional hard override for the runner Python (used by CLI background runs).
+    runner_python: str | None = None
+    # If True, fail fast when CUDA is unavailable.
+    require_cuda: bool = True
     max_new_tokens: int = 512
     temperature: float = 0.2
+    context_chunk_chars: int = 8000
+    # If >0, use tokenizer-based chunking with this max token count per chunk.
+    # Falls back to char-based chunking when 0.
+    context_chunk_tokens: int = 0
 
 
 class RoutingSettings(BaseModel):
-    preferred_agents: list[str] = Field(default_factory=lambda: ["openai_compat", "hf_local", "mock"])
+    preferred_agents: list[str] = Field(default_factory=lambda: ["openai_compat", "hf_local"])
 
 
 class DomainKnowledgeSettings(BaseModel):
@@ -142,6 +150,27 @@ class PlanningSearchSettings(BaseModel):
     timeout_seconds: int = 8
 
 
+class PlanningParallelSettings(BaseModel):
+    """
+    Optional parallel planner candidates.
+
+    When enabled, multiple planners are run in parallel against the same planning
+    context pack. The orchestrator selects the best plan by PlanLint + tie-breakers.
+    """
+
+    enabled: bool = False
+    # Ordered list of planner names to try in parallel. If empty, the explicit
+    # planner argument (if any) is used as the only candidate.
+    planners: list[str] = Field(default_factory=list)
+    # Cap on parallel workers to keep this bounded/deterministic.
+    max_workers: int = 3
+
+
+class PathRiskRule(BaseModel):
+    glob: str
+    penalty: float = 0.1
+
+
 class OracleConfidenceSettings(BaseModel):
     """
     Oracle Confidence Model (OCM) policy settings.
@@ -163,11 +192,14 @@ class OracleCoverageBudgetSettings(BaseModel):
 
     enabled: bool = True
     min_acceptance_blocks: int = 0
-    min_invariant_blocks: int = 0
+    min_invariant_blocks: int = 6
     min_golden_trace_cases: int = 0
     min_differential_cases: int = 0
     min_fuzz_iterations: int = 0
-    # Optional placeholder for future coverage threshold enforcement (not all repos provide coverage tooling).
+    # Optional line-coverage threshold in [0,1]. When set, pytest gates are wrapped under coverage.py
+    # (best-effort, local runs only) and PASS can be downgraded if coverage is below threshold.
+    # If coverage tooling/artifacts are missing, the run reports coverage_threshold_unavailable=true
+    # but does not fail solely due to missing tooling.
     coverage_threshold: float | None = None
     critical_module_globs: list[str] = Field(default_factory=list)
 
@@ -267,6 +299,20 @@ class StucknessGuardrailSettings(BaseModel):
     escalate_model_after_stuck_events: int = 1
 
 
+class CognitivePerfectionSettings(BaseModel):
+    """
+    CPM-CA v2 promotion thresholds (config-gated).
+    """
+
+    enabled: bool = False
+    require_all_gates: bool = True
+    allow_empty_gates: bool = False
+    min_merge_score_r0: float = 0.0
+    min_merge_score_r1: float = 0.0
+    min_merge_score_r2: float = 0.0
+    min_merge_score_r3: float = 0.0
+
+
 class CodeAssistConfig(BaseModel):
     daily_budget_usd: float = 10.0
     openai: OpenAISettings = Field(default_factory=OpenAISettings)
@@ -276,6 +322,8 @@ class CodeAssistConfig(BaseModel):
     orchestrator_docs: OrchestratorDocsSettings = Field(default_factory=OrchestratorDocsSettings)
     world_model: WorldModelSettings = Field(default_factory=WorldModelSettings)
     planning_search: PlanningSearchSettings = Field(default_factory=PlanningSearchSettings)
+    planning_parallel: PlanningParallelSettings = Field(default_factory=PlanningParallelSettings)
+    path_risk: list[PathRiskRule] = Field(default_factory=lambda: [])
     oracle_confidence: OracleConfidenceSettings = Field(default_factory=OracleConfidenceSettings)
     oracle_coverage: OracleCoverageBudgetSettings = Field(default_factory=OracleCoverageBudgetSettings)
     oracle_resolution: OracleResolutionSettings = Field(default_factory=OracleResolutionSettings)
@@ -283,6 +331,7 @@ class CodeAssistConfig(BaseModel):
     dual_control: DualControlSettings = Field(default_factory=DualControlSettings)
     lvs: LearningValueSchedulerSettings = Field(default_factory=LearningValueSchedulerSettings)
     stuckness: StucknessGuardrailSettings = Field(default_factory=StucknessGuardrailSettings)
+    cognitive_perfection: CognitivePerfectionSettings = Field(default_factory=CognitivePerfectionSettings)
 
     @classmethod
     def default_config(cls) -> "CodeAssistConfig":
@@ -388,6 +437,7 @@ def ensure_repo_config(repo_root: Path) -> Path:
             continue
 
     # Fall back to defaults.
+    seeded_marker = cfg_dir / "config.seeded"
     if yaml is not None:
         tmpl = _packaged_default_config_text()
         if tmpl and tmpl.strip():
@@ -396,6 +446,10 @@ def ensure_repo_config(repo_root: Path) -> Path:
                 obj = yaml.safe_load(tmpl)
                 CodeAssistConfig.model_validate(obj)
                 repo_yml.write_text(tmpl.rstrip() + "\n", encoding="utf-8")
+                try:
+                    seeded_marker.write_text("seeded_from_default\n", encoding="utf-8")
+                except Exception:
+                    pass
                 return repo_yml
             except Exception:
                 pass
@@ -403,8 +457,14 @@ def ensure_repo_config(repo_root: Path) -> Path:
     cfg = CodeAssistConfig.default_config().model_dump(mode="json")
     if yaml is None:
         repo_json.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        try:
+            seeded_marker.write_text("seeded_from_default\n", encoding="utf-8")
+        except Exception:
+            pass
         return repo_json
     repo_yml.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    try:
+        seeded_marker.write_text("seeded_from_default\n", encoding="utf-8")
+    except Exception:
+        pass
     return repo_yml
-
-

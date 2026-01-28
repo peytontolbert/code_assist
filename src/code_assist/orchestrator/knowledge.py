@@ -4,7 +4,6 @@ import json
 import math
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -221,6 +220,97 @@ class SQLiteKnowledgeStore:
                   key TEXT PRIMARY KEY,
                   value_json TEXT NOT NULL,
                   updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+            # ---------- Meta learning / CAAM L3 ----------
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS playbooks (
+                  playbook_id TEXT PRIMARY KEY,
+                  task_type TEXT NOT NULL,
+                  failure_sig TEXT NOT NULL,
+                  failure_pattern_json TEXT NOT NULL,
+                  repair_sequence_json TEXT NOT NULL,
+                  success_count INTEGER NOT NULL,
+                  failure_count INTEGER NOT NULL,
+                  avg_duration_ms REAL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_playbooks_task_type ON playbooks(task_type)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_playbooks_failure_sig ON playbooks(failure_sig)")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS playbook_applications (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  playbook_id TEXT NOT NULL,
+                  task_id TEXT NOT NULL,
+                  matched_failure_sig TEXT NOT NULL,
+                  outcome TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_playbook_apps_playbook ON playbook_applications(playbook_id)")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS discovery_meta (
+                  task_id TEXT NOT NULL,
+                  node_id TEXT,
+                  c REAL NOT NULL,
+                  total_expansions INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (task_id, node_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS discovery_states (
+                  task_id TEXT NOT NULL,
+                  node_id TEXT,
+                  proposal_key TEXT NOT NULL,
+                  max_reward REAL NOT NULL,
+                  visits INTEGER NOT NULL,
+                  last_reward REAL NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (task_id, node_id, proposal_key)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_discovery_states_task ON discovery_states(task_id)")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gate_pass_probabilities (
+                  task_type TEXT NOT NULL,
+                  gate_name TEXT NOT NULL,
+                  pass_count INTEGER NOT NULL,
+                  fail_count INTEGER NOT NULL,
+                  skip_count INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (task_type, gate_name)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_gate_probs_task_type ON gate_pass_probabilities(task_type)")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS meta_feedback (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  task_id TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  predicted_value REAL,
+                  actual_value REAL,
+                  context_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL
                 )
                 """
             )
@@ -840,5 +930,226 @@ class SQLiteKnowledgeStore:
                     conn.execute("DELETE FROM repo_index_terms WHERE term=?", (t,))
                 else:
                     conn.execute("UPDATE repo_index_terms SET df=? WHERE term=?", (int(new_df), t))
+
+    # ---------- Meta learning / CAAM L3 ----------
+
+    def upsert_playbook(
+        self,
+        *,
+        playbook_id: str,
+        task_type: str,
+        failure_sig: str,
+        failure_pattern: dict[str, Any],
+        repair_sequence: dict[str, Any],
+        success_delta: int = 1,
+        failure_delta: int = 0,
+        avg_duration_ms: float | None = None,
+    ) -> None:
+        now = utc_now().isoformat()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT success_count, failure_count FROM playbooks WHERE playbook_id=?",
+                (str(playbook_id),),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO playbooks (
+                      playbook_id, task_type, failure_sig, failure_pattern_json, repair_sequence_json,
+                      success_count, failure_count, avg_duration_ms, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(playbook_id),
+                        str(task_type),
+                        str(failure_sig),
+                        json.dumps(failure_pattern or {}, separators=(",", ":"), ensure_ascii=False),
+                        json.dumps(repair_sequence or {}, separators=(",", ":"), ensure_ascii=False),
+                        int(max(0, int(success_delta))),
+                        int(max(0, int(failure_delta))),
+                        (float(avg_duration_ms) if avg_duration_ms is not None else None),
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                sc = int(row[0] or 0) + int(success_delta)
+                fc = int(row[1] or 0) + int(failure_delta)
+                conn.execute(
+                    """
+                    UPDATE playbooks
+                    SET failure_pattern_json=?,
+                        repair_sequence_json=?,
+                        success_count=?,
+                        failure_count=?,
+                        avg_duration_ms=?,
+                        updated_at=?
+                    WHERE playbook_id=?
+                    """,
+                    (
+                        json.dumps(failure_pattern or {}, separators=(",", ":"), ensure_ascii=False),
+                        json.dumps(repair_sequence or {}, separators=(",", ":"), ensure_ascii=False),
+                        int(max(0, sc)),
+                        int(max(0, fc)),
+                        (float(avg_duration_ms) if avg_duration_ms is not None else None),
+                        now,
+                        str(playbook_id),
+                    ),
+                )
+
+    def match_playbooks(self, *, task_type: str, failure_sig: str, limit: int = 3) -> list[dict[str, Any]]:
+        lim = max(0, min(50, int(limit)))
+        if lim <= 0:
+            return []
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT playbook_id, task_type, failure_sig, failure_pattern_json, repair_sequence_json,
+                       success_count, failure_count, avg_duration_ms, created_at, updated_at
+                FROM playbooks
+                WHERE task_type=? AND failure_sig=?
+                ORDER BY success_count DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (str(task_type), str(failure_sig), int(lim)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                out.append(
+                    {
+                        "playbook_id": str(r[0]),
+                        "task_type": str(r[1]),
+                        "failure_sig": str(r[2]),
+                        "failure_pattern": json.loads(r[3] or "{}"),
+                        "repair_sequence": json.loads(r[4] or "{}"),
+                        "success_count": int(r[5] or 0),
+                        "failure_count": int(r[6] or 0),
+                        "avg_duration_ms": (float(r[7]) if r[7] is not None else None),
+                        "created_at": str(r[8]),
+                        "updated_at": str(r[9]),
+                    }
+                )
+            except Exception:
+                continue
+        return out
+
+    def record_playbook_application(self, *, playbook_id: str, task_id: str, matched_failure_sig: str, outcome: str) -> None:
+        now = utc_now().isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO playbook_applications (playbook_id, task_id, matched_failure_sig, outcome, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(playbook_id), str(task_id), str(matched_failure_sig), str(outcome), now),
+            )
+
+    def save_discovery_buffer_dict(self, *, buf: dict[str, Any]) -> None:
+        """
+        Persist DiscoveryBuffer.to_dict() output for cross-run reuse.
+        """
+        try:
+            task_id = str(buf.get("task_id") or "")
+            node_id = buf.get("node_id")
+            node_id_s = str(node_id) if node_id is not None else None
+            c = float(buf.get("c") or 1.0)
+            total_exp = int(buf.get("total_expansions") or 0)
+            states = buf.get("states") if isinstance(buf.get("states"), dict) else {}
+        except Exception:
+            return
+        if not task_id:
+            return
+        now = utc_now().isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO discovery_meta (task_id, node_id, c, total_expansions, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (task_id, node_id_s, float(c), int(total_exp), now),
+            )
+            if isinstance(states, dict):
+                for k, v in states.items():
+                    if not k or not isinstance(v, dict):
+                        continue
+                    try:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO discovery_states
+                              (task_id, node_id, proposal_key, max_reward, visits, last_reward, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                task_id,
+                                node_id_s,
+                                str(k),
+                                float(v.get("max_reward") or 0.0),
+                                int(v.get("visits") or 0),
+                                float(v.get("last_reward") or 0.0),
+                                now,
+                            ),
+                        )
+                    except Exception:
+                        continue
+
+    def load_discovery_buffer_dict(self, *, task_id: str, node_id: str | None) -> dict[str, Any] | None:
+        tid = str(task_id or "")
+        if not tid:
+            return None
+        node_id_s = str(node_id) if node_id is not None else None
+        with self._conn() as conn:
+            meta = conn.execute(
+                "SELECT c, total_expansions FROM discovery_meta WHERE task_id=? AND node_id IS ?",
+                (tid, node_id_s),
+            ).fetchone()
+            rows = conn.execute(
+                "SELECT proposal_key, max_reward, visits, last_reward FROM discovery_states WHERE task_id=? AND node_id IS ?",
+                (tid, node_id_s),
+            ).fetchall()
+        if meta is None and not rows:
+            return None
+        c = float(meta[0]) if meta is not None else 1.0
+        total_exp = int(meta[1]) if meta is not None else 0
+        states: dict[str, Any] = {}
+        for r in rows:
+            try:
+                states[str(r[0])] = {"max_reward": float(r[1]), "visits": int(r[2]), "last_reward": float(r[3])}
+            except Exception:
+                continue
+        return {"task_id": tid, "node_id": node_id_s, "c": c, "total_expansions": total_exp, "states": states}
+
+    def record_gate_result(self, *, task_type: str, gate_name: str, status: str) -> None:
+        """
+        Maintain lightweight per-gate pass/fail counts to support calibration/scheduling.
+        """
+        tt = str(task_type or "").strip().lower() or "unknown"
+        gn = str(gate_name or "").strip()
+        st = str(status or "").strip().upper()
+        if not gn:
+            return
+        now = utc_now().isoformat()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT pass_count, fail_count, skip_count FROM gate_pass_probabilities WHERE task_type=? AND gate_name=?",
+                (tt, gn),
+            ).fetchone()
+            p = int(row[0] or 0) if row is not None else 0
+            f = int(row[1] or 0) if row is not None else 0
+            s = int(row[2] or 0) if row is not None else 0
+            if st == "PASS":
+                p += 1
+            elif st == "FAIL":
+                f += 1
+            else:
+                s += 1
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO gate_pass_probabilities (task_type, gate_name, pass_count, fail_count, skip_count, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (tt, gn, int(p), int(f), int(s), now),
+            )
+
 
 

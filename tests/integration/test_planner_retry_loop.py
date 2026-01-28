@@ -5,7 +5,6 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-import pytest
 
 from code_assist.agents.plan_base import GeneratedPlan, PlanAgent
 from code_assist.orchestrator.models import PlanNode, TaskPlan

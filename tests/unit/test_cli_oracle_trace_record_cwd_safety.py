@@ -3,7 +3,6 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-import pytest
 
 
 def _run(cmd: list[str], cwd: Path) -> None:

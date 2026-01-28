@@ -30,6 +30,23 @@ from code_assist.orchestrator.processes import (
 
 app = typer.Typer(add_completion=False, help="code_assist: transactional orchestrator agent")
 
+_RUNNER_ENV_VAR = "CODE_ASSIST_RUNNER_PYTHON"
+
+
+def _apply_configured_runner_python_env(*, repo: Path) -> None:
+    """
+    DRY helper: if repo config sets hf_local.runner_python, export it for this process.
+    """
+    try:
+        from code_assist.orchestrator.config import load_config
+
+        cfg, _ = load_config(repo)
+        rp = getattr(getattr(cfg, "hf_local", None), "runner_python", None)
+        if rp:
+            os.environ[_RUNNER_ENV_VAR] = str(rp)
+    except Exception:
+        pass
+
 def _echo_json(obj: object, *, indent: int | None = 2, ensure_ascii: bool = False) -> None:
     """
     Emit JSON without terminal wrapping.
@@ -61,19 +78,24 @@ def _pick_background_python(*, agent: str, planner: str) -> str:
     Motivation: users may have `code-assist` installed into a lightweight env (no torch),
     but want background runs to use `hf_local`/`hf_local_planner` which require torch+transformers.
     """
-    requested = (os.environ.get("CODE_ASSIST_RUNNER_PYTHON") or "").strip()
+    requested = (os.environ.get(_RUNNER_ENV_VAR) or "").strip()
     if requested:
         return requested
 
     # Default: current interpreter.
     candidates: list[str] = [sys.executable]
 
-    # Heuristic: if running under conda base, check for a sibling env `envs/ai/bin/python`.
+    # Heuristic: if running under conda base, check for a sibling env
+    # `envs/code_assist_runtime/bin/python` first, then `envs/ai/bin/python`.
     try:
         root = Path(sys.executable).resolve().parents[1]  # e.g. ~/miniconda3
         ai = (root / "envs" / "ai" / "bin" / "python").resolve()
+        runtime = (root / "envs" / "code_assist_runtime" / "bin" / "python").resolve()
+        # Prefer code_assist_runtime over ai if both exist.
         if ai.exists():
             candidates.insert(0, str(ai))
+        if runtime.exists():
+            candidates.insert(0, str(runtime))
     except Exception:
         pass
 
@@ -125,8 +147,8 @@ def task_create(
         "--wait/--no-wait",
         help="If running, wait for completion (prints verdict). Default: --no-wait (spawn background run and return immediately).",
     ),
-    agent: str = typer.Option("hf_local", help="Work agent for generation (hf_local|openai_compat|mock)"),
-    planner: str = typer.Option("hf_local_planner", help="Planner agent for DAG planning (hf_local_planner|openai_compat_planner|mock_planner)"),
+    agent: str = typer.Option("hf_local", help="Work agent for generation (hf_local|openai_compat)"),
+    planner: str = typer.Option("hf_local_planner", help="Planner agent for DAG planning (hf_local_planner|openai_compat_planner)"),
     auto_plan: bool = typer.Option(True, "--auto-plan/--no-auto-plan", help="If no stored plan exists, call planner before default plan."),
     act_on_pass: bool = typer.Option(
         True,
@@ -140,6 +162,7 @@ def task_create(
 ) -> None:
     orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
+    _apply_configured_runner_python_env(repo=repo)
     task = orch.create_task(objective=objective, task_type=task_type)
     out: dict[str, object] = {"task": task.model_dump(mode="json")}
     if run:
@@ -501,7 +524,7 @@ def incident_create(
 
     Creates a new task with task_type=incident and stores a DETECT artifact + event.
     """
-    orch = Orchestrator.for_repo(repo, agent="mock")
+    orch = Orchestrator.for_repo(repo)
     orch.init_repo_state()
     task = orch.create_task(objective=f"Incident: {summary}", task_type="incident")
     sig_obj = None
@@ -784,7 +807,7 @@ def task_run(
         help="Use legacy single-step executor (orch.run_task) instead of DAG executor (orch.run_task_dag).",
     ),
     agent: Optional[str] = typer.Option(
-        None, help="Optional agent to generate proposals when inbox is empty (mock|openai_compat)"
+        None, help="Optional agent to generate proposals when inbox is empty (openai_compat|hf_local)"
     ),
     agent_param: Optional[list[str]] = typer.Option(
         None,
@@ -955,7 +978,7 @@ def task_plan(
     task_id: str = typer.Option(...),
     verify_profile: str = typer.Option("default", help="Default verification profile for plan nodes"),
     max_repairs: int = typer.Option(5, help="Default max repair budget per node"),
-    planner: str = typer.Option("mock_planner", help="Planner agent name (mock_planner|openai_compat_planner|hf_local_planner)"),
+    planner: str = typer.Option("hf_local_planner", help="Planner agent name (hf_local_planner|openai_compat_planner)"),
     planner_param: Optional[list[str]] = typer.Option(None, help="Planner param(s) as key=value (repeatable)"),
     plan_path: Optional[Path] = typer.Option(None, exists=True, help="Optional JSON plan file to load instead of calling a planner agent"),
     lint_plan: bool = typer.Option(True, help="If true, run PlanLint before storing the plan"),
@@ -970,10 +993,18 @@ def task_plan(
         if lint_plan:
             from code_assist.orchestrator.plan_lint import lint_plan as _lint_plan
             from code_assist.orchestrator.models import Task as TaskModel
+            from code_assist.orchestrator.plan_contract import parse_plan_policy
 
             t = orch.log.get_task(task_id)
             task_model = t if t is not None else TaskModel(task_id=task_id, objective="", task_type="bugfix")
-            res = _lint_plan(task=task_model, plan=plan, profiles_dir=orch.paths.profiles_dir)
+            policy = {}
+            obj_contract = (repo / "spec" / "objective_contract.md").resolve()
+            if obj_contract.exists():
+                try:
+                    policy = parse_plan_policy(obj_contract.read_text(encoding="utf-8")) or {}
+                except Exception:
+                    policy = {}
+            res = _lint_plan(task=task_model, plan=plan, profiles_dir=orch.paths.profiles_dir, policy=policy)
             ap = orch._write_artifact_json(task_id=task_id, relpath="plan_lint_import.json", obj=res.model_dump())  # type: ignore[attr-defined]
             orch.log.append(Event(task_id=task_id, type="PLAN_LINT", payload={"ok": bool(res.ok), "artifact_path": str(ap), "source": "task-plan --plan-path"}))
             if not res.ok:
@@ -1005,14 +1036,14 @@ def task_run_dag(
     verify_profile: str = typer.Option("default", help="Final verification profile (also used by default plans)"),
     target_branch: str = typer.Option("main", help="Branch to promote into on success"),
     max_repairs: int = typer.Option(5, help="Default max repairs for a default plan (and for planners that use it)"),
-    agent: Optional[str] = typer.Option(None, help="Optional work agent to generate proposals (mock|openai_compat|hf_local)"),
+    agent: Optional[str] = typer.Option(None, help="Optional work agent to generate proposals (openai_compat|hf_local)"),
     agent_param: Optional[list[str]] = typer.Option(None, help="Agent param override(s) as key=value (repeatable)."),
     auto_plan: bool = typer.Option(
         True,
         "--auto-plan/--no-auto-plan",
         help="If no stored plan exists, try calling a planner (OpenAI or hf_local_planner) before falling back to the deterministic default plan.",
     ),
-    planner: Optional[str] = typer.Option(None, help="Planner agent name (mock_planner|openai_compat_planner|hf_local_planner)"),
+    planner: Optional[str] = typer.Option(None, help="Planner agent name (openai_compat_planner|hf_local_planner)"),
     planner_param: Optional[list[str]] = typer.Option(None, help="Planner param override(s) as key=value (repeatable)."),
     act_on_pass: bool = typer.Option(
         False,
@@ -1025,6 +1056,7 @@ def task_run_dag(
     # If hf_local/hf_local_planner is requested, ensure we use the right Python env (e.g., conda "ai")
     # This ensures torch/transformers work even if the current Python doesn't have them.
     # Also check if auto_plan might use hf_local_planner by default (when OpenAI is disabled)
+    _apply_configured_runner_python_env(repo=repo)
     requested_agent = (agent or "").strip()
     requested_planner = (planner or "").strip()
     # If auto_plan is enabled and no planner specified, check config to see if it would default to hf_local_planner
@@ -1629,7 +1661,7 @@ def worker_run_next(
                     task_id=item.task_id,
                     type="WORKER_ENV_WARNING",
                     payload={
-                        "message": f"Worker running in {sys.executable} but hf_local/hf_local_planner may need {runner_py}. Consider setting CODE_ASSIST_RUNNER_PYTHON={runner_py}",
+                        "message": f"Worker running in {sys.executable} but hf_local/hf_local_planner may need {runner_py}. Consider setting {_RUNNER_ENV_VAR}={runner_py}",
                         "current_python": sys.executable,
                         "recommended_python": runner_py,
                     },
@@ -1668,5 +1700,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-

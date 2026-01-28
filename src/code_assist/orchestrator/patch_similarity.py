@@ -9,7 +9,6 @@ from __future__ import annotations
 import difflib
 from typing import Any
 
-from code_assist.orchestrator.patch_utils import normalize_patch_text
 
 
 def compute_patch_similarity(patch1: str, patch2: str) -> float:

@@ -16,3 +16,7 @@ def test_hf_local_allows_zero_temperature_config() -> None:
     assert a.config.temperature == 0.0
 
 
+def test_hf_local_parses_require_cuda_flag() -> None:
+    a = HFLocalAgent.from_params({"hf_require_cuda": "true"})
+    assert a.config.require_cuda is True
+

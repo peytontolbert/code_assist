@@ -86,9 +86,13 @@ def guess_setup_steps(*, repo_root: Path, sandbox: SandboxSpec | None, venv_root
 
     # Prefer python when both exist; it's the current orchestrator default.
     if py_files:
+        has_project_meta = (repo_root / "pyproject.toml").exists() or (repo_root / "setup.py").exists()
         # If we have a requirements file, we can do deterministic-ish installs.
         has_reqs = (repo_root / "requirements.txt").exists()
         if sbox.type == "local":
+            # If there's no project metadata, avoid venv/pip setup (keeps offline/default tests stable).
+            if not has_project_meta:
+                return [], extra_env
             py_tag = f"py{sys.version_info.major}.{sys.version_info.minor}"
             deps_hash = _hash_files(py_files, salt=py_tag)
             venv_dir = venv_root / f"{py_tag}-{deps_hash[:16]}"
@@ -253,5 +257,4 @@ def guess_setup_steps(*, repo_root: Path, sandbox: SandboxSpec | None, venv_root
         )
 
     return ([], extra_env)
-
 

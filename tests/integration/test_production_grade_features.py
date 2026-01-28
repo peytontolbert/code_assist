@@ -197,6 +197,8 @@ def test_events_jsonl_is_written_with_gate_results(tmp_path: Path) -> None:
     assert all(o.get("task_id") == task.task_id for o in objs)
     # Should include per-gate events for correlation/streaming.
     assert any(o.get("type") == "GATE_RESULT" for o in objs)
+    # Discovery buffer updates are emitted when candidates are verified.
+    assert any(o.get("type") == "DISCOVERY_BUFFER_UPDATED" for o in objs)
 
 
 def test_metrics_computation_smoke(tmp_path: Path) -> None:
@@ -425,5 +427,4 @@ def test_worker_queue_enqueue_dequeue(tmp_path: Path) -> None:
     assert got is not None
     assert got.task_id == "T-0001"
     assert q.dequeue() is None
-
 

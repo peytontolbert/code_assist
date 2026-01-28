@@ -73,8 +73,18 @@
 ```python
 # plan_base.py:20-40
 class PlanAgent(ABC):
-    def propose_plan(...) -> GeneratedPlan:
-        # Returns plan with verifiable nodes
+    @abstractmethod
+    def propose_plan(
+        self,
+        *,
+        task_id: str,
+        repo_root: Path,
+        objective: str,
+        task_type: str,
+        verify_profile: str,
+        max_repairs: int,
+        planning_context_pack_path: Path | None = None,
+    ) -> GeneratedPlan: ...
 ```
 
 #### 1.3 Contract-Aware Planning
@@ -149,12 +159,19 @@ feedback_block = f"\nPlanLint feedback (must fix):\n{feedback}\n" if feedback el
 **Code Evidence**:
 ```python
 # retriever.py:45-104
-def search(self, *, query_text: str, top_k: int = 8, ...) -> list[RetrievalHit]:
+def search(
+    self,
+    *,
+    query_text: str,
+    top_k: int = 8,
+    path_allow_globs: list[str] | None = None,
+) -> list[RetrievalHit]:
     # Deterministic TF-IDF scoring
     qtoks = token_counts(query_text or "", max_terms=64)
     df = self.store.get_index_term_df(terms)
     # ... computable scoring ...
     scored.sort(key=lambda x: (-x[0], x[1]["path"], x[1]["start_line"]))
+    ...
 ```
 
 #### 2.2 Replayable/Stable (Axiom A4)
@@ -246,9 +263,17 @@ skill_artifacts = self.knowledge.retrieve_skill_artifacts(...)
 
 **Code Evidence**:
 ```python
-# orchestrator.py:4111-4153
-def _candidate_allocation(self, *, task_type: str, attempt: int, stuck: bool, ...) -> tuple[int, int]:
+# orchestrator.py:5092-5100
+def _candidate_allocation(
+    self,
+    *,
+    task_type: str,
+    attempt: int,
+    stuck: bool,
+    stuck_events: int,
+) -> tuple[int, int]:
     # Adaptive allocation: bounded drift from baseline using UCB.
+    ...
 ```
 
 ### ⚠️ **Gaps**
@@ -312,7 +337,6 @@ def _candidate_allocation(
     attempt: int,
     stuck: bool,
     retrieval_scores: list[float] | None = None,  # NEW
-    ...
 ) -> tuple[int, int]:
     # Use retrieval scores to bias allocation
     if retrieval_scores:

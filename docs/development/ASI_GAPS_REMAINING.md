@@ -1,5 +1,7 @@
 # Remaining ASI Gaps Analysis
 
+> Superseded by `docs/development/ASI_COMPLIANCE_STATUS.md` (January 27, 2026). This document is historical.
+
 ## Summary
 
 After reviewing ASI.md requirements and the current implementation, here's the status of remaining gaps:

@@ -1,5 +1,7 @@
 # ASI Compliance Verification
 
+> Superseded by `docs/development/ASI_COMPLIANCE_STATUS.md` (January 27, 2026). This document is historical.
+
 ## Summary
 
 All ASI.md violations have been fixed. The system now implements contract-derived action space following ASI.md principles.

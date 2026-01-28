@@ -32,6 +32,7 @@ ASI.md identifies this as the "biggest gap" (A1): "we're weak on turning vague o
 def mine_invariants_from_code(*, file_path: Path, function_name: str | None = None):
     # Extracts docstrings, type hints, call sites
     # Returns list of MinedInvariant objects
+    ...
 ```
 
 #### 1.2 Contract Decomposition
@@ -46,6 +47,7 @@ def mine_invariants_from_code(*, file_path: Path, function_name: str | None = No
 def decompose_contract_into_subclaims(*, objective: str, contract_text: str | None = None):
     # Pattern matching for: "must parse input", "preserve ordering", "backward compatible", etc.
     # Returns list of ContractSubclaim objects
+    ...
 ```
 
 #### 1.3 Metamorphic Relation Suggestions
@@ -60,6 +62,7 @@ def decompose_contract_into_subclaims(*, objective: str, contract_text: str | No
 # oracle_synthesis.py:152-170
 def suggest_metamorphic_relations(*, function_name: str, return_type: str | None = None):
     # Returns list of suggested metamorphic relations
+    ...
 ```
 
 #### 1.4 Integration with Contract Compiler
@@ -84,6 +87,7 @@ def compile_objective_contract(
     # Decomposes objective into subclaims
     # Mines invariants from touched_paths
     # Enhances contract with suggested invariants
+    ...
 ```
 
 ### How It Works
@@ -136,6 +140,7 @@ def _compute_adaptive_budget(
 ) -> int:
     # Checks for progress signals
     # Returns: base_max_repairs + extension (capped at 2x)
+    ...
 ```
 
 #### 2.2 Integration with Node Execution
@@ -200,6 +205,7 @@ def _skill_transfer_profiles(self, *, base_profile: str) -> list[str]:
     # Enhanced: discovers additional profiles automatically
     # Includes: base_profile, security_strict, and common profiles if available
     # Capped at 4 profiles for efficiency
+    ...
 ```
 
 #### 3.2 Comprehensive Transfer Validation

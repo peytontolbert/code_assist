@@ -1,5 +1,7 @@
 # Deep ASI.md Analysis: All Changes Against ASI Principles
 
+> Superseded by `docs/development/ASI_COMPLIANCE_STATUS.md` (January 27, 2026). This document is historical.
+
 ## Executive Summary
 
 After deep analysis, **ALL my changes violated ASI.md principles**. The existing codebase also has violations, but my "fixes" made it worse by adding more hardcoding instead of fixing the root architectural issue.
@@ -85,7 +87,7 @@ Context packs should **reflect** contract-derived constraints, not **derive** th
 ```python
 # In orchestrator.py
 if not node_allowed_prefixes:
-    self.log.append(Event(type="AGENT_SKIPPED", ...))
+    self.log.append(Event(type="AGENT_SKIPPED"))  # ... other fields omitted
     continue  # Skip agent
 ```
 
@@ -198,7 +200,7 @@ The **Contract Compiler** should:
 **Implementation**:
 ```python
 # In node_contract_compiler.py
-def compile_node_contract(...) -> NodeContract:
+def compile_node_contract(*args, **kwargs) -> NodeContract:
     # ... existing contract compilation ...
     
     # NEW: Derive action space (ASI-aligned)

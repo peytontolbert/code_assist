@@ -131,7 +131,7 @@ if node_contract and node_contract.action_space:
         )
 else:
     # Fallback to plan (backward compatibility)
-    # ... existing logic ...
+    ...  # existing logic
 ```
 
 ### 4. Remove Hardcoded Methods

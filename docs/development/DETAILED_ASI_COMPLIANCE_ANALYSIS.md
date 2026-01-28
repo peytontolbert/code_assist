@@ -1,5 +1,7 @@
 # Detailed ASI Compliance Analysis
 
+> Superseded by `docs/development/ASI_COMPLIANCE_STATUS.md` (January 27, 2026). This document is historical.
+
 ## Executive Summary
 
 **Status**: ✅ **FULLY COMPLIANT** with ASI.md core principles

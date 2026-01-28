@@ -1,5 +1,7 @@
 # Comprehensive ASI.md Compliance Analysis
 
+> Superseded by `docs/development/ASI_COMPLIANCE_STATUS.md` (January 27, 2026). This document is historical.
+
 ## Executive Summary
 
 **Overall Status**: ✅ **Fully Compliant** with ASI.md core principles
@@ -67,6 +69,7 @@ def _derive_action_space(
     # Derive from node.allowed_prefixes (planner-specified)
     # Derive from objective semantics (docs-only detection)
     # Derive from node role (read-only roles)
+    ...
 ```
 
 #### 1.2 Materializes Contracts in Worktree
@@ -78,11 +81,12 @@ def _derive_action_space(
 **Code Evidence**:
 ```python
 # node_contract_compiler.py:266-340
-def compile_node_contract(...) -> NodeContract | None:
+def compile_node_contract(*args, **kwargs) -> NodeContract | None:
     # If spec file exists, return it (do NOT overwrite)
     # If node objective has contract tags, write verbatim
     # Otherwise, draft deterministic stub from acceptance_criteria
     # Derives action space from contract, objective, and role
+    ...
 ```
 
 #### 1.3 Objective Contract Compilation
@@ -167,6 +171,7 @@ type: Literal[
 # Learning Value Scheduler (LVS): choose next gate based on value/cost rather than FIFO.
 if kind == "gate" and lvs is not None:
     # Adaptive gate ordering based on value/cost
+    ...
 ```
 
 ### ✅ **Axiom A1 Compliance** (Tasks are Reducible to Verifiable Objectives)
@@ -206,6 +211,7 @@ if kind == "gate" and lvs is not None:
 def search(self, *, query_text: str, top_k: int = 8, path_allow_globs: list[str] | None = None):
     # Deterministic TF-IDF scoring
     # Enumerable: all indexed chunks
+    ...
 ```
 
 #### 3.2 Compute Allocation (Scheduler)
@@ -216,10 +222,18 @@ def search(self, *, query_text: str, top_k: int = 8, path_allow_globs: list[str]
 
 **Code Evidence**:
 ```python
-# orchestrator.py:4111-4158
-def _candidate_allocation(self, *, task_type: str, attempt: int, stuck: bool, ...):
+# orchestrator.py:5092-5100
+def _candidate_allocation(
+    self,
+    *,
+    task_type: str,
+    attempt: int,
+    stuck: bool,
+    stuck_events: int,
+) -> tuple[int, int]:
     # Adaptive allocation: bounded drift from baseline using UCB
     # Deterministic, budget-aware
+    ...
 ```
 
 #### 3.3 Proposal Inbox (Search Queue)
@@ -284,6 +298,7 @@ if node_contract and node_contract.action_space:
 def _topo_order(self, plan: TaskPlan) -> list[PlanNode]:
     # Topological sort of DAG nodes
     # Ensures correct execution order
+    ...
 ```
 
 #### 4.2 Contract-Aware Planning
@@ -370,6 +385,7 @@ elif node_contract and node_contract.action_space:
 if effective_action_space:
     # Enforce can_modify_files constraint
     # Enforce allowed_prefixes constraint
+    ...
 ```
 
 #### 5.2 Allocation Heuristics
@@ -399,6 +415,7 @@ def validate_patch_text(self, patch_text: str, *, task_type: Optional[str] = Non
     # Forbids absolute paths, path traversal
     # Denies secret files, malicious patterns
     # Validates patch format
+    ...
 ```
 
 ### ✅ **ASI.md Policy Definition Compliance**
@@ -453,6 +470,7 @@ def add_skill_artifact(
     regression: dict[str, Any] | None = None,
     proof: dict[str, Any] | None = None,
 ):
+    ...
 ```
 
 #### 6.2 Retrieval and Reuse
@@ -473,6 +491,7 @@ def retrieve_skill_artifacts(
 ) -> list[dict[str, Any]]:
     # TF-IDF scoring for semantic search
     # Returns scored results
+    ...
 ```
 
 #### 6.3 Episodic Memory
@@ -491,6 +510,7 @@ def retrieve_episodic_memory(
     query_text: str,
     limit: int = 3,
 ) -> list[dict[str, Any]]:
+    ...
 ```
 
 ### ✅ **Axiom A5 Compliance** (Skill Artifacts are Valid Memoization)
@@ -553,9 +573,10 @@ failed_gates.extend(gate_failed)
 **Code Evidence**:
 ```python
 # envcapsule.py:134-185
-def write_envcapsule(...):
+def write_envcapsule(*args, **kwargs):
     # Captures: platform, tool versions, git state, lockfiles, env vars
     # Enables replayability
+    ...
 ```
 
 #### 7.4 Invariant Maps
@@ -607,11 +628,11 @@ def _maybe_promote_skill_artifact(
     self,
     *,
     verdict: Verdict,  # Must be PASS
-    ...
 ) -> str | None:
     # Only promotes on PASS
     # Stores complete skill artifact
     # Includes transfer gates
+    ...
 ```
 
 #### 8.2 Transfer Gates

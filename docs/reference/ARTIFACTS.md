@@ -28,6 +28,7 @@ and per-node artifacts even for “simple” objectives.
 - **Typed-ops patches**: `.code_assist/artifacts/<TASK_ID>/typed_ops/<PROPOSAL_KEY>.diff` (or node-scoped)
 - **Oracle artifacts**: `.code_assist/artifacts/<TASK_ID>/oracle/**` (docs-as-tests, traces, spec_lint, properties, etc.)
 - **Incident artifacts**: `.code_assist/artifacts/<TASK_ID>/incident/<KIND>/<TS>.json`
+- **Discovery buffer**: `.code_assist/artifacts/<TASK_ID>/discovery_buffer/latest.json` (task) and `discovery_buffer/node_<NODE_ID>/latest.json` (node)
 
 ### Decision record (`decisions/.../attempt-####.json`)
 
@@ -101,4 +102,3 @@ referenced from `PROPOSAL_APPLIED` events as `observation_delta_json`.
 
 Oracle gates write structured artifacts per gate run (specs, compile results, run summaries, diffs, generated tests).
 Human-in-loop question/answer flows are stored under `oracle/human/` (see `task-question` / `task-answer`).
-

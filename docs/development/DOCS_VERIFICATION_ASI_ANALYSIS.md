@@ -1,5 +1,7 @@
 # Documentation Verification in ASI Architecture
 
+> Superseded by `docs/development/ASI_COMPLIANCE_STATUS.md` (January 27, 2026). This document is historical.
+
 ## Understanding the Structure
 
 **Critical Distinction:**
@@ -53,7 +55,7 @@
 
 ```python
 # In contract_compiler.py
-def compile_objective_contract(...) -> ObjectiveContract:
+def compile_objective_contract(*args, **kwargs) -> ObjectiveContract:
     # ... existing contract compilation ...
     
     # NEW: For "docs" objectives, derive documentation verification requirements
@@ -217,6 +219,7 @@ def test_all_public_apis_documented():
         # Parse AST to find public functions/classes
         # Check if they have docstrings
         # Collect undocumented ones
+        pass
     
     assert len(undocumented) == 0, f"Undocumented APIs: {undocumented}"
 ```
@@ -238,6 +241,7 @@ def test_all_docs_examples_execute():
         # Extract code blocks
         # Try to execute them
         # Collect failures
+        pass
     
     assert len(examples) > 0, "No examples found in docs"
     # Run examples and verify they pass
@@ -286,6 +290,7 @@ def test_all_docs_symbols_exist():
         # Extract code symbol references (e.g., `Orchestrator`, `code_assist.cli`)
         # Try to import/verify they exist
         # Collect failures
+        pass
     
     assert len(referenced_symbols) > 0, "No symbol references found"
     # Verify all symbols exist

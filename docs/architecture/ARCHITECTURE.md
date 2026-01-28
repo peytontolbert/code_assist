@@ -16,9 +16,11 @@ This doc is intentionally concise and points you to the canonical code.
   - Executes deterministic gates from a `VerifyProfile` (local or docker sandbox) and persists logs + verdict.
 - **Policy**: `code_assist.orchestrator.policy.PolicyEngine`
   - Validates patches/paths/commands; enforces deny-lists and “production change requires tests/specs” rules.
+- **Discovery buffer**: `code_assist.orchestrator.discovery_buffer.DiscoveryBuffer`
+  - Test-time search reuse: max-reward tracking + PUCT-style scoring for candidate selection (no weight updates).
 - **Context packs**: `code_assist.orchestrator.context_pack.ContextPackCompiler`
   - Builds deterministic context packs from repo state, domain docs, and optional world-model knowledge.
-- **Event log**: `code_assist.orchestrator.log` (SQLite) + `artifacts/<TASK_ID>/events.jsonl`
+- **Event log**: `code_assist.orchestrator.event_log.SQLiteEventLog` (SQLite) + `artifacts/<TASK_ID>/events.jsonl`
   - SQLite is the source of truth; JSONL is a convenient export/streaming artifact.
 - **CLI**: `code_assist.cli` (`code-assist` entrypoint)
   - Public interface for init/task management/metrics/worker queue.
@@ -44,6 +46,32 @@ Docs correctness is enforced via deterministic verification gates:
 - `docs_as_tests`: compiles `ACCEPTANCE:` blocks into executable tests and runs them
 
 For docs-ish objectives, the orchestrator will automatically prefer the `docs_strict` verify profile (unless you explicitly pass a different `--verify-profile`).
+
+### Contract-driven planning (objective contract)
+
+Objective contracts can optionally define a full DAG plan and lint policy:
+
+- `PLAN_NODE:` blocks (JSON) define explicit plan nodes.
+- `PLAN_POLICY:` block (JSON) tunes PlanLint requirements.
+
+Example:
+
+    PLAN_POLICY:
+    ```json
+    {"require_canonical_nodes": false, "require_allowed_prefixes": false}
+    ```
+
+    PLAN_NODE: retrieve
+    ```json
+    {"title": "Gather context", "objective": "Locate relevant code", "depends_on": [], "verify_profile": "no_gates"}
+    ```
+
+    PLAN_NODE: implement
+    ```json
+    {"title": "Implement", "objective": "Apply fix", "depends_on": ["retrieve"], "verify_profile": "general_strict"}
+    ```
+
+If present, the contract-defined plan takes precedence over planner agents.
 
 ### Production contracts (orchestrator self-checks)
 

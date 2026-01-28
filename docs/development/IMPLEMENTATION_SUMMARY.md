@@ -192,7 +192,7 @@ node = PlanNode(
     node_id="implement",
     allowed_prefixes=["docs/", "README.md"]
 )
-pack_path = compiler.compile(task=task, node=node, ...)
+pack_path = compiler.compile(task=task, node=node)  # ... other args omitted
 pack = json.loads(pack_path.read_text())
 assert "node_constraints" in pack
 assert pack["node_constraints"]["allowed_file_prefixes"] == ["docs/", "README.md"]
@@ -203,7 +203,7 @@ assert "CRITICAL" in pack["node_constraints"]["instruction"]
 ```python
 # Test docs-only task detection
 task = Task(objective="ensure docs are updated")
-pack_path = compiler.compile(task=task, ...)
+pack_path = compiler.compile(task=task)  # ... other args omitted
 pack = json.loads(pack_path.read_text())
 assert pack["agent_instructions"]["is_docs_only"] is True
 assert "docs_only_instruction" in pack["agent_instructions"]

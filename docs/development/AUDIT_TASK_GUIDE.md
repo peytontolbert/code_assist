@@ -256,16 +256,16 @@ For task T-0033 ("ensure docs are updated"):
    ACCEPTANCE: docs_are_current
    ```python
    # Verify all docs/ files are referenced and up to date
-   from pathlib import Path
-   docs_dir = Path("docs")
-   spec_dir = Path("spec")
-   
-   # Check that key documentation exists
-   assert (docs_dir / "reference" / "CLI.md").exists()
-   assert (docs_dir / "reference" / "AGENTS.md").exists()
-   
-   # Check that docs reference real code symbols
-   # (add actual verification logic here)
+from pathlib import Path
+docs_dir = Path("docs")
+spec_dir = Path("spec")
+
+# Check that key documentation exists
+assert (docs_dir / "reference" / "CLI.md").exists()
+assert (docs_dir / "reference" / "AGENTS.md").exists()
+
+# Check that docs reference real code symbols
+# (add actual verification logic here)
    ```
    ```
 

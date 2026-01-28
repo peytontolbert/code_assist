@@ -46,12 +46,17 @@ hf_local:
   model_id: meta-llama/Llama-3.2-3B-Instruct
   cache_dir: /data/checkpoints
   local_files_only: true
-  device: null
+  device: "cuda:0"
+  # Optional: hard override for background runs (otherwise auto-detected).
+  runner_python: "/home/peyton/miniconda3/envs/code_assist_runtime/bin/python3.11"
+  require_cuda: true
   max_new_tokens: 512
   temperature: 0.2
+  context_chunk_chars: 8000
+  context_chunk_tokens: 0
 
 routing:
-  preferred_agents: ["openai_compat", "hf_local", "mock"]
+  preferred_agents: ["openai_compat", "hf_local"]
 
 domain_knowledge:
   enabled: true
@@ -97,17 +102,26 @@ planning_search:
   max_hits_per_pattern: 50
   timeout_seconds: 8
 
+planning_parallel:
+  enabled: false
+  planners: ["openai_compat_planner", "hf_local_planner"]
+  max_workers: 3
+
 oracle_confidence:
   enabled: true
   minimum_required: 0.0
 
-oracle_coverage_budget:
+oracle_coverage:
   enabled: true
   min_acceptance_blocks: 0
   min_invariant_blocks: 0
   min_golden_trace_cases: 0
   min_differential_cases: 0
   min_fuzz_iterations: 0
+  # Optional line-coverage threshold in [0,1]. When set, pytest gates are wrapped under coverage.py
+  # (best-effort, local runs only) and PASS can be downgraded if coverage is below threshold.
+  # If coverage tooling/artifacts are missing, the run reports `coverage_threshold_unavailable=true`
+  # but does not fail solely due to missing tooling.
   coverage_threshold: null
   critical_module_globs: []
 
@@ -134,6 +148,38 @@ stuckness_guardrail:
   stuck_max_loc_delta: 400
   ask_human_after_stuck_events: 2
   escalate_model_after_stuck_events: 1
+
+path_risk:
+  - glob: "security/**"
+    penalty: 0.2
+  - glob: "auth/**"
+    penalty: 0.2
+  - glob: ".github/**"
+    penalty: 0.1
+
+discovery_reward:
+  # Reward shaping weights are controlled via env vars (defaults shown).
+  w_pass: 1.0
+  w_conf: 0.3
+  w_cov: 0.1
+  w_fail_gate: 0.05
+  w_flake: 0.05
+  w_overfit: 0.3
+  w_mutation: 0.2
+  w_trivial: 0.2
+  w_risk_high: 0.2
+  w_risk_critical: 0.4
+  w_gate_delta: 0.05
+  w_strength_pass: 0.2
+  w_coverage_pass: 0.1
+  w_loc: 0.001
+  w_touch: 0.01
+  w_evidence: 0.1
+  w_time: 0.0001
+  w_lint: 0.1
+  w_format: 0.05
+  min: 0.0
+  max: 2.0
 ```
 
 ### Domain knowledge (repo-authored docs)
@@ -165,7 +211,7 @@ This avoids mixing “repo truth” with “AI-produced internal notes” while 
 
 `oracle_confidence` lets the orchestrator compute a confidence score and optionally enforce a minimum.
 
-`oracle_coverage_budget` defines best-effort “coverage as a contract” targets. A task can fail even if verification gates pass when these budgets are too thin.
+`oracle_coverage` defines best-effort “coverage as a contract” targets. A task can fail even if verification gates pass when these budgets are too thin.
 
 ### Dual-control approvals
 
@@ -178,4 +224,3 @@ This avoids mixing “repo truth” with “AI-produced internal notes” while 
 ### Stuckness guardrail
 
 `stuckness_guardrail` detects repeated failures or lack of progress and enforces an escalation ladder (e.g., require evidence patches, cap churn, ask for human input).
-

@@ -2,7 +2,6 @@
 
 ### Built-in agents
 
-- `mock`: deterministic, for tests/demos
 - `openai_compat`: OpenAI-compatible Chat Completions API
 - `hf_local`: local HuggingFace/transformers agent (Llama instruct-style models)
 
@@ -16,7 +15,6 @@ code-assist agent-list
 
 ### Built-in planners
 
-- `mock_planner`: deterministic planner (tests/demos)
 - `openai_compat_planner`: OpenAI-compatible planner
 - `hf_local_planner`: local HuggingFace/transformers planner (optional, requires `.[hf]`)
 
@@ -83,7 +81,6 @@ When no `--agent` is provided and the inbox is empty, the orchestrator:
 
 - prefers the best agent by prior success stats (if enough trials)
 - then tries `routing.preferred_agents` from config
-- always falls back to `mock`
 
 ### Observability
 
@@ -93,8 +90,8 @@ Agent call failures are recorded as `AGENT_ERROR` events (see `code-assist task-
 
 Agents and planners can be provided via entry points:
 
-- Work agents: `code_assist.work_agents`
-- Planner agents: `code_assist.plan_agents`
+- Work agents: entry point group `code_assist\.work_agents`
+- Planner agents: entry point group `code_assist\.plan_agents`
 
 Use `agent-list` / `planner-list` to see plugin sources.
 

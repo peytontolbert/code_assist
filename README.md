@@ -136,12 +136,6 @@ The orchestrator consumes proposals in order and records provenance in `.code_as
 
 To auto-generate proposals when the inbox is empty:
 
-- **Mock agent** (deterministic, for tests/demos):
-
-```bash
-code-assist task-run --repo /path/to/git/repo --task-id T-0001 --agent mock
-```
-
 - **OpenAI-compatible agent** (Chat Completions API):
 
 Set environment variables:
@@ -176,7 +170,7 @@ Key settings:
 - `openai.enabled` (master toggle)
 - `openai.*` (api_key, model, price_table)
 - `hf_local.*` (model_id, cache_dir `/data/checkpoints`, local_files_only)
-- `routing.preferred_agents` (e.g. `["openai_compat","hf_local","mock"]`)
+- `routing.preferred_agents` (e.g. `["openai_compat","hf_local"]`)
 
 Show the effective config:
 

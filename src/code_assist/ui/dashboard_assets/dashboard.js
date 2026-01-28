@@ -6,6 +6,7 @@ let selectedProjectId = null;
 let fsCurrentPath = '/data';
 let workspacePath = null; // absolute root path (repo or worktree)
 let chatTab = 'chat';
+let verdictRefreshTimer = null;
 let openTabs = []; // [{ path, title, kind: 'file'|'diff', content }]
 let activeTab = null;
 let settings = { auto_accept: false, voice_mode: false, enable_risk_bundles: false };
@@ -853,6 +854,7 @@ async function selectTask(taskId) {
   if (!selectedProjectId) return;
   selectedTaskId = taskId;
   resetEvents();
+  renderVerdict({ verdict: null });
   const info = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(taskId)}/info`);
   selectedTaskStatus = info && info.task ? info.task.status : null;
   const obj = (info && info.task && typeof info.task.objective === 'string') ? info.task.objective.trim() : '';
@@ -865,6 +867,7 @@ async function selectTask(taskId) {
   await resolveWorkspaceRoot();
   await refreshWorkspace();
   await hydrateChatFromEvents();
+  await refreshVerdict();
   // Start live updates: SSE when possible, polling as a safety net.
   startEventStream();
   if (pollTimer) clearInterval(pollTimer);
@@ -874,13 +877,18 @@ async function selectTask(taskId) {
 
 function _processEvents(items) {
   if (!Array.isArray(items) || items.length === 0) return;
+  let sawVerdict = false;
   for (const ev of items) {
     afterId = Math.max(afterId, ev.event_id);
     el('events').textContent += `[${ev.event_id}] ${ev.ts} ${ev.type}\n${fmt(ev.payload)}\n\n`;
     _liveFromEvent(ev);
+    if (ev.type === 'VERIFICATION_RUN' || ev.type === 'PROMOTION_BLOCKED') {
+      sawVerdict = true;
+    }
   }
   el('event_cursor').textContent = 'after_id=' + afterId;
   if (chatTab === 'events') el('events').scrollTop = el('events').scrollHeight;
+  if (sawVerdict) scheduleVerdictRefresh();
 }
 
 async function hydrateChatFromEvents() {
@@ -986,11 +994,94 @@ function toggleChat() {
 }
 
 function selectChatTab(kind) {
-  chatTab = (kind === 'events') ? 'events' : 'chat';
+  if (kind === 'verdict') chatTab = 'verdict';
+  else if (kind === 'events') chatTab = 'events';
+  else chatTab = 'chat';
   el('chatTab_chat').setAttribute('aria-selected', chatTab === 'chat' ? 'true' : 'false');
   el('chatTab_events').setAttribute('aria-selected', chatTab === 'events' ? 'true' : 'false');
+  el('chatTab_verdict').setAttribute('aria-selected', chatTab === 'verdict' ? 'true' : 'false');
   el('chatMessages').style.display = (chatTab === 'chat') ? 'block' : 'none';
   el('events').style.display = (chatTab === 'events') ? 'block' : 'none';
+  el('verdictPanel').style.display = (chatTab === 'verdict') ? 'block' : 'none';
+  if (chatTab === 'verdict') {
+    refreshVerdict();
+  }
+}
+
+function _fmtNum(n, digits) {
+  if (!Number.isFinite(n)) return '—';
+  const d = Number.isFinite(digits) ? digits : 3;
+  return n.toFixed(d);
+}
+
+function _badge(text, extra) {
+  const cls = extra ? `badge ${extra}` : 'badge';
+  return `<span class="${cls}">${_escapeHtml(String(text || ''))}</span>`;
+}
+
+function renderVerdict(payload) {
+  const host = el('verdictPanel');
+  if (!host) return;
+  const v = payload && payload.verdict && typeof payload.verdict === 'object' ? payload.verdict : null;
+  if (!v) {
+    host.innerHTML = `<div class="verdictEmpty">No verdict yet.</div>`;
+    return;
+  }
+  const cpm = v.cpm_v2 && typeof v.cpm_v2 === 'object' ? v.cpm_v2 : null;
+  const status = String(v.status || 'UNKNOWN');
+  const runKey = payload && payload.run_key ? String(payload.run_key) : '';
+  const gatePass = cpm ? `${Math.round((Number(cpm.gate_pass_fraction) || 0) * 100)}%` : '—';
+  const mergeScore = cpm ? _fmtNum(Number(cpm.merge_score), 3) : '—';
+  const blast = cpm ? String(cpm.blast_radius || '—') : '—';
+  const kind = cpm ? String(cpm.change_kind || '—') : '—';
+  const gatesReq = cpm && Array.isArray(cpm.gate_set_required) ? cpm.gate_set_required : [];
+  const deficits = cpm && Array.isArray(cpm.deficits) ? cpm.deficits : [];
+  const missing = cpm && Array.isArray(cpm.missing_gates) ? cpm.missing_gates : [];
+  const riskTier = cpm && cpm.risk_tier ? String(cpm.risk_tier) : '';
+  const pathHits = cpm && Array.isArray(cpm.path_risk_hits) ? cpm.path_risk_hits.length : 0;
+
+  host.innerHTML = `
+    <div class="verdictHeader">
+      <div class="verdictTitle">CPM-CA v2</div>
+      ${_badge(status, status === 'PASS' ? 'running' : '')}
+      ${runKey ? _badge(`run:${runKey}`) : ''}
+      ${riskTier ? _badge(`risk:${riskTier}`) : ''}
+      ${pathHits ? _badge(`path-risk:${pathHits}`) : ''}
+    </div>
+    <div class="verdictGrid">
+      <div class="verdictCard"><div class="verdictLabel">MergeScore</div><div class="verdictValue mono">${_escapeHtml(mergeScore)}</div></div>
+      <div class="verdictCard"><div class="verdictLabel">Gate Pass</div><div class="verdictValue mono">${_escapeHtml(gatePass)}</div></div>
+      <div class="verdictCard"><div class="verdictLabel">Blast Radius</div><div class="verdictValue mono">${_escapeHtml(blast)}</div></div>
+      <div class="verdictCard"><div class="verdictLabel">Change Kind</div><div class="verdictValue mono">${_escapeHtml(kind)}</div></div>
+    </div>
+    <div class="verdictCard" style="margin-top:10px;">
+      <div class="verdictLabel">Required Gate Set</div>
+      <div class="verdictList">${gatesReq.length ? gatesReq.map(x => _badge(x)).join('') : '<span class="verdictEmpty">—</span>'}</div>
+    </div>
+    <div class="verdictCard" style="margin-top:10px;">
+      <div class="verdictLabel">Deficits</div>
+      <div class="verdictList">${deficits.length ? deficits.map(x => _badge(x)).join('') : '<span class="verdictEmpty">none</span>'}</div>
+    </div>
+    <div class="verdictCard" style="margin-top:10px;">
+      <div class="verdictLabel">Missing Gates</div>
+      <div class="verdictList">${missing.length ? missing.map(x => _badge(x)).join('') : '<span class="verdictEmpty">none</span>'}</div>
+    </div>
+  `;
+}
+
+async function refreshVerdict() {
+  if (!selectedProjectId || !selectedTaskId) return;
+  try {
+    const out = await api(`/api/project/${encodeURIComponent(selectedProjectId)}/task/${encodeURIComponent(selectedTaskId)}/verdict/latest`);
+    renderVerdict(out || {});
+  } catch (e) {
+    renderVerdict({ verdict: null });
+  }
+}
+
+function scheduleVerdictRefresh() {
+  if (verdictRefreshTimer) clearTimeout(verdictRefreshTimer);
+  verdictRefreshTimer = setTimeout(() => refreshVerdict(), 200);
 }
 
 async function loadSettings() {
@@ -1351,5 +1442,3 @@ restoreSidebarTab();
 setTimeout(() => {
   restoreRecentProjects();
 }, 50);
-
-

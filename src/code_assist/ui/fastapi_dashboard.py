@@ -762,6 +762,38 @@ def create_app(*, repo: Path | None = None, fs_root: Path | None = None):
         wt = ps.orch.workspace.worktree_path(task_id)
         return {"task": task.model_dump(mode="json"), "worktree_path": str(wt), "branch": f"task/{task_id}"}
 
+    @app.get("/api/project/{project_id}/task/{task_id}/verdict/latest")
+    def task_latest_verdict(project_id: str, task_id: str) -> dict[str, Any]:
+        ps = state.get_project(project_id)
+        task = ps.orch.log.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="unknown_task")
+        vdir = (ps.orch.paths.artifacts_dir / task_id / "verdicts").resolve()
+        if not vdir.exists():
+            return {"verdict": None}
+        latest_path: Path | None = None
+        latest_mtime = 0.0
+        for cand in vdir.glob("*.json"):
+            try:
+                st = cand.stat()
+            except Exception:
+                continue
+            if st.st_mtime > latest_mtime:
+                latest_mtime = st.st_mtime
+                latest_path = cand
+        if latest_path is None:
+            return {"verdict": None}
+        try:
+            obj = json.loads(latest_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            obj = None
+        run_key = latest_path.stem
+        return {
+            "verdict": obj if isinstance(obj, dict) else None,
+            "run_key": run_key,
+            "path": str(latest_path),
+        }
+
     @app.get("/api/project/{project_id}/task/{task_id}/events")
     def task_events(project_id: str, task_id: str, after_id: int = 0, limit: int = 200) -> dict[str, Any]:
         ps = state.get_project(project_id)
@@ -947,5 +979,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
 

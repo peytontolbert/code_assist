@@ -111,10 +111,12 @@
         <div id="chatTabs">
           <div class="tab" aria-selected="true" id="chatTab_chat" onclick="selectChatTab('chat')">Chat</div>
           <div class="tab" aria-selected="false" id="chatTab_events" onclick="selectChatTab('events')">Events</div>
+          <div class="tab" aria-selected="false" id="chatTab_verdict" onclick="selectChatTab('verdict')">Verdict</div>
         </div>
         <div id="chatBody">
           <div id="chatMessages"></div>
           <pre id="events" class="mono" style="display:none; height: 100%;"></pre>
+          <div id="verdictPanel" style="display:none;"></div>
         </div>
         <div id="chatInput">
           <div id="chatContext" class="chatContext" style="display:none;"></div>
@@ -155,5 +157,4 @@
     </div>
   </body>
 </html>
-
 

@@ -165,6 +165,28 @@ pre.code { margin: 0; background: var(--panel); border: 1px solid var(--border);
 #chatInput { padding: 10px; border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 8px; align-items: center; }
 #chatText { flex: 1; min-width: 120px; resize: vertical; }
 
+/* Verdict panel */
+#verdictPanel {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(15, 23, 51, 0.65);
+  min-height: 120px;
+}
+.verdictHeader { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.verdictTitle { font-weight: 900; }
+.verdictGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin-top: 10px; }
+.verdictCard {
+  border: 1px solid var(--border2);
+  border-radius: 10px;
+  background: rgba(15, 23, 51, 0.85);
+  padding: 8px 10px;
+}
+.verdictLabel { color: var(--muted); font-size: 11px; font-weight: 900; }
+.verdictValue { margin-top: 4px; font-weight: 900; font-size: 14px; }
+.verdictList { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.verdictEmpty { color: var(--muted); font-size: 12px; }
+
 /* Chat context chips */
 .chatContext {
   flex: 1;
@@ -245,5 +267,4 @@ pre.code { margin: 0; background: var(--panel); border: 1px solid var(--border);
 .fsItem .name { font-weight: 700; }
 .fsItem .hint { color: #aab4d6; font-size: 12px; }
 .fsFooter { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-
 
